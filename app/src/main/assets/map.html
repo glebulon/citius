@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #dce5df; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+    .badge, .controls, .credit { position: absolute; font: 12px sans-serif; }
+    .badge { top: 12px; left: 12px; padding: 8px 11px; color: #102321;
+      background: #f6f4e9ee; border-radius: 5px; font-weight: bold; }
+    .controls { top: 12px; right: 12px; display: grid; gap: 5px; }
+    button { width: 40px; height: 40px; border: 0; border-radius: 5px;
+      color: #f7f4e8; background: #163734; font-size: 23px; }
+    button.follow { font-size: 17px; background: #d95c35; }
+    .credit { bottom: 0; right: 0; padding: 4px 6px; background: #ffffffe8; }
+    .credit a { color: #164e76; }
+  </style>
+</head>
+<body>
+  <canvas id="map"></canvas>
+  <div class="badge" id="badge">WAITING FOR GPS FIX</div>
+  <div class="controls">
+    <button id="zoomIn" aria-label="Zoom in">+</button>
+    <button id="zoomOut" aria-label="Zoom out">-</button>
+    <button class="follow" id="follow" aria-label="Follow GPS">GPS</button>
+  </div>
+  <div class="credit">&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></div>
+  <script>
+    "use strict";
+    const canvas = document.getElementById("map");
+    const context = canvas.getContext("2d");
+    const tiles = new Map();
+    const route = [];
+    const pointers = new Map();
+    const tileSize = 256;
+    const maxLat = 85.05112878;
+    let center = { lat: 0, lon: 0 };
+    let position = null;
+    let zoom = 15;
+    let follow = true;
+    let dragging = false;
+    let lastPinch = 0;
+    let framePending = false;
+
+    function project(lat, lon) {
+      const scale = tileSize * Math.pow(2, zoom);
+      const safeLat = Math.max(-maxLat, Math.min(maxLat, lat));
+      const radians = safeLat * Math.PI / 180;
+      return {
+        x: (lon + 180) / 360 * scale,
+        y: (1 - Math.log(Math.tan(radians) + 1 / Math.cos(radians)) / Math.PI) / 2 * scale
+      };
+    }
+
+    function unproject(x, y) {
+      const scale = tileSize * Math.pow(2, zoom);
+      return {
+        lon: x / scale * 360 - 180,
+        lat: Math.atan(Math.sinh(Math.PI * (1 - 2 * y / scale))) * 180 / Math.PI
+      };
+    }
+
+    function sizeCanvas() {
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = Math.round(canvas.clientWidth * ratio);
+      canvas.height = Math.round(canvas.clientHeight * ratio);
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      draw();
+    }
+
+    function scheduleDraw() {
+      if (framePending) return;
+      framePending = true;
+      requestAnimationFrame(() => { framePending = false; draw(); });
+    }
+
+    function draw() {
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      context.fillStyle = "#dce5df";
+      context.fillRect(0, 0, width, height);
+      const origin = project(center.lat, center.lon);
+      const count = Math.pow(2, zoom);
+      const left = origin.x - width / 2;
+      const top = origin.y - height / 2;
+      for (let x = Math.floor(left / tileSize); x <= Math.floor((left + width) / tileSize); x++) {
+        for (let y = Math.floor(top / tileSize); y <= Math.floor((top + height) / tileSize); y++) {
+          if (y < 0 || y >= count) continue;
+          const wrapped = ((x % count) + count) % count;
+          const key = `${zoom}/${wrapped}/${y}`;
+          let tile = tiles.get(key);
+          if (!tile) {
+            tile = new Image();
+            tile.onload = scheduleDraw;
+            tile.src = `https://tile.openstreetmap.org/${key}.png`;
+            tiles.set(key, tile);
+            if (tiles.size > 160) tiles.delete(tiles.keys().next().value);
+          }
+          if (tile.complete && tile.naturalWidth) {
+            context.drawImage(tile, x * tileSize - left, y * tileSize - top, tileSize, tileSize);
+          }
+        }
+      }
+      if (route.length) {
+        context.beginPath();
+        route.forEach((point, index) => {
+          const pixel = project(point.lat, point.lon);
+          const x = pixel.x - left, y = pixel.y - top;
+          if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+        });
+        context.strokeStyle = "#0c4b48";
+        context.lineWidth = 5;
+        context.lineJoin = "round";
+        context.stroke();
+        context.strokeStyle = "#dff5bc";
+        context.lineWidth = 2;
+        context.stroke();
+      }
+      if (position) {
+        const pixel = project(position.lat, position.lon);
+        const x = pixel.x - left, y = pixel.y - top;
+        context.beginPath();
+        context.arc(x, y, 9, 0, Math.PI * 2);
+        context.fillStyle = "#e35c32";
+        context.fill();
+        context.lineWidth = 3;
+        context.strokeStyle = "white";
+        context.stroke();
+      }
+    }
+
+    window.addGpsFix = function(lat, lon) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) ||
+          Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
+      position = { lat, lon };
+      route.push(position);
+      if (route.length > 50000) route.shift();
+      if (follow) center = position;
+      document.getElementById("badge").textContent = follow ? "LIVE - FOLLOWING" : "LIVE - EXPLORE";
+      scheduleDraw();
+    };
+
+    function setFollow(enabled) {
+      follow = enabled;
+      document.getElementById("follow").style.background = enabled ? "#d95c35" : "#163734";
+      if (enabled && position) center = position;
+      scheduleDraw();
+    }
+
+    function changeZoom(amount) {
+      zoom = Math.min(19, Math.max(2, zoom + amount));
+      scheduleDraw();
+    }
+
+    document.getElementById("zoomIn").onclick = () => changeZoom(1);
+    document.getElementById("zoomOut").onclick = () => changeZoom(-1);
+    document.getElementById("follow").onclick = () => setFollow(true);
+    canvas.addEventListener("pointerdown", event => {
+      canvas.setPointerCapture(event.pointerId);
+      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      dragging = true;
+    });
+    canvas.addEventListener("pointermove", event => {
+      const previous = pointers.get(event.pointerId);
+      if (!previous) return;
+      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        const distance = Math.hypot(a.x - b.x, a.y - b.y);
+        if (lastPinch && distance > lastPinch * 1.35) { changeZoom(1); lastPinch = distance; }
+        else if (lastPinch && distance < lastPinch / 1.35) { changeZoom(-1); lastPinch = distance; }
+        else if (!lastPinch) lastPinch = distance;
+        return;
+      }
+      if (!dragging) return;
+      const pixel = project(center.lat, center.lon);
+      center = unproject(pixel.x - (event.clientX - previous.x),
+                         pixel.y - (event.clientY - previous.y));
+      setFollow(false);
+    });
+    function release(event) {
+      pointers.delete(event.pointerId);
+      lastPinch = 0;
+      dragging = pointers.size > 0;
+    }
+    canvas.addEventListener("pointerup", release);
+    canvas.addEventListener("pointercancel", release);
+    canvas.addEventListener("wheel", event => {
+      event.preventDefault();
+      changeZoom(event.deltaY < 0 ? 1 : -1);
+    }, { passive: false });
+    window.addEventListener("resize", sizeCanvas);
+    sizeCanvas();
+  </script>
+</body>
+</html>

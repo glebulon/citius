@@ -1,0 +1,211 @@
+package com.citius
+
+import android.app.Application
+import android.os.Handler
+import android.os.Looper
+import com.arashivision.inskmp.insble.data.BleDeviceCore
+import com.arashivision.sdk.camera.InstaCameraSDK
+import com.arashivision.sdk.camera.api.CameraDevice
+import com.arashivision.sdk.camera.core.callback.BleScanCallback
+import com.arashivision.sdk.camera.core.model.ConnectType
+import com.arashivision.sdk.camera.core.model.FunctionMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+
+data class CameraState(
+    val connected: Boolean = false,
+    val scanning: Boolean = false,
+    val busy: Boolean = false,
+    val recording: Boolean = false,
+    val name: String = "",
+    val status: String = "Not connected"
+)
+
+/**
+ * Insta360 camera control over BLE only (no camera Wi-Fi) through Insta360 Android SDK 2.1.5.
+ * Tested with an Ace Pro. All state changes happen on the main thread.
+ */
+class InstaCamera(private val app: Application, private val onChanged: (CameraState) -> Unit) {
+    /** Receives phone timestamps bracketing each recording SDK call. */
+    fun interface TimingSink {
+        fun record(action: String, before: PhoneStamp, after: PhoneStamp, failure: Throwable?)
+    }
+
+    var timing: TimingSink? = null
+    var state = CameraState()
+        private set
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val main = Handler(Looper.getMainLooper())
+    private val found = linkedMapOf<String, BleDeviceCore>()
+    private var camera: CameraDevice? = null
+    private var sdkReady = false
+    private var closed = false
+
+    init {
+        scope.launch {
+            while (isActive) {
+                delay(1500)
+                val device = camera
+                if (!state.connected || state.busy || device == null) continue
+                val working = runCatching { withTimeout(5000) { device.capture.isWorking() } }.getOrNull()
+                if (working == null) {
+                    if (runCatching { !device.isConnected() }.getOrDefault(false)) {
+                        release()
+                        update { CameraState(status = "Connection lost") }
+                    }
+                } else if (working != state.recording) {
+                    update { copy(recording = working, status = if (working) "Recording" else "Idle") }
+                }
+            }
+        }
+    }
+
+    fun scan(onFinished: (List<BleDeviceCore>) -> Unit) {
+        check(!state.connected && !state.busy && !state.scanning) { "Camera is busy" }
+        val device = sdkCamera()
+        found.clear()
+        update { copy(scanning = true, status = "Scanning for Insta360 cameras (10 s)...") }
+        device.scan(10_000L, object : BleScanCallback {
+            override fun onStarted() = Unit
+
+            override fun onScanning(bleDevice: BleDeviceCore) {
+                main.post { found[bleDevice.address] = bleDevice }
+            }
+
+            override fun onFinished(bleDeviceList: List<BleDeviceCore>) {
+                main.post {
+                    if (closed) return@post
+                    bleDeviceList.forEach { found[it.address] = it }
+                    update { copy(scanning = false, status = "Found ${found.size} camera(s)") }
+                    onFinished(found.values.toList())
+                }
+            }
+
+            override fun onError(throwable: Throwable) {
+                update { copy(scanning = false, status = "Scan failed: ${describe(throwable)}") }
+            }
+        })
+    }
+
+    fun connect(address: String) {
+        check(!state.connected && !state.busy) { "Camera already connected" }
+        val target = found[address] ?: error("Select a camera from the scan")
+        val device = sdkCamera()
+        if (state.scanning) {
+            device.stopScan()
+            update { copy(scanning = false) }
+        }
+        task("Connecting to ${target.name ?: address} (BLE)") {
+            device.connect(target, true).getOrThrow()
+            check(device.isConnected()) { "Camera did not confirm the connection" }
+            val name = device.system.getCameraType().getOrNull()?.toString() ?: target.name ?: "Insta360"
+            val working = device.capture.isWorking()
+            update {
+                copy(connected = true, name = name, recording = working,
+                    status = if (working) "Recording" else "Connected")
+            }
+        }
+    }
+
+    fun startRecording() {
+        val device = connectedCamera()
+        if (state.recording) return
+        task("Starting video recording") {
+            val capture = device.capture
+            capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
+            capture.syncAllParams()
+            timed("startCapture") { capture.startCapture() }
+            val working = timed("start_isWorking") { capture.isWorking() }
+            update {
+                copy(recording = working,
+                    status = if (working) "Recording" else "Start sent; camera not reporting recording yet")
+            }
+        }
+    }
+
+    /** [after] runs once the stop attempt finishes, whether or not it succeeded. */
+    fun stopRecording(after: () -> Unit = {}) {
+        val device = connectedCamera()
+        task("Stopping video recording", after) {
+            timed("stopCapture") { device.capture.stopCapture() }
+            val working = timed("stop_isWorking") { device.capture.isWorking() }
+            update {
+                copy(recording = working, status = if (working) "Stop sent; camera still recording" else "Idle")
+            }
+        }
+    }
+
+    fun disconnect() {
+        check(!state.recording) { "Stop the log (camera recording) before disconnecting the camera" }
+        check(!state.busy) { "Wait for the current camera command" }
+        release()
+        update { CameraState(status = "Disconnected") }
+    }
+
+    fun close() {
+        closed = true
+        scope.cancel()
+        release()
+    }
+
+    private fun sdkCamera(): CameraDevice {
+        if (!sdkReady) {
+            InstaCameraSDK.init(app) { cacheDir = app.cacheDir.absolutePath }
+            sdkReady = true
+        }
+        return camera ?: CameraDevice.get(ConnectType.BLE).also { camera = it }
+    }
+
+    private fun connectedCamera(): CameraDevice =
+        camera?.takeIf { state.connected } ?: error("Connect the camera first")
+
+    private fun release() {
+        runCatching { camera?.stopScan() }
+        runCatching { camera?.release() }
+        camera = null
+    }
+
+    private fun update(change: CameraState.() -> CameraState) {
+        val apply = {
+            if (!closed) {
+                state = state.change()
+                onChanged(state)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply() else main.post(apply)
+    }
+
+    private fun task(message: String, after: () -> Unit = {}, block: suspend () -> Unit) {
+        check(!state.busy) { "A camera command is already in progress" }
+        update { copy(busy = true, status = message) }
+        scope.launch {
+            try {
+                withTimeout(20_000) { block() }
+            } catch (error: Exception) {
+                update { copy(status = "Error: ${describe(error)}") }
+            } finally {
+                update { copy(busy = false) }
+                after()
+            }
+        }
+    }
+
+    private suspend fun <T> timed(action: String, call: suspend () -> T): T {
+        val before = PhoneStamp.now()
+        try {
+            return call().also { timing?.record(action, before, PhoneStamp.now(), null) }
+        } catch (error: Exception) {
+            timing?.record(action, before, PhoneStamp.now(), error)
+            throw error
+        }
+    }
+
+    private fun describe(error: Throwable) = error.message ?: error.javaClass.simpleName
+}
