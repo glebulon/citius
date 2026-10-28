@@ -108,13 +108,30 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             val name = device.system.getCameraType().getOrNull()?.toString() ?: target.name ?: "Insta360"
             val capture = device.capture
             val working = capture.isWorking()
+            var warmed = working
             if (!working) {
-                capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
-                capture.syncAllParams()
+                // Right after BLE connect the camera can still be initializing and
+                // report an unknown lens/module, which makes the SDK throw
+                // InvalidLensException. Wait, then retry once before leaving mode
+                // setup to startRecording.
+                val prepare = suspend {
+                    if (capture.functionMode.getValue().getOrNull() != FunctionMode.VIDEO_NORMAL) {
+                        capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
+                    }
+                    capture.syncAllParams()
+                }
+                delay(1_500)
+                warmed = runCatching { prepare() }.isSuccess
+                if (!warmed) {
+                    delay(2_000)
+                    warmed = runCatching { prepare() }.isSuccess
+                }
             }
             update {
                 copy(connected = true, name = name, recording = working,
-                    status = if (working) "Recording" else "Connected")
+                    status = if (working) "Recording"
+                        else if (warmed) "Connected"
+                        else "Connected (first record may be slower)")
             }
         }
     }
