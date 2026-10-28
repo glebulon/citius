@@ -153,6 +153,38 @@ object ObdPids {
         }
         return values.ifEmpty { null }
     }
+
+    fun rawBytes(pid: ObdPid, response: String): ByteArray {
+        val data = Elm327Response.data(response, pid.pid).firstOrNull { it.size >= pid.bytes } ?: return ByteArray(0)
+        return ByteArray(pid.bytes) { i -> (data[i] and 0xFF).toByte() }
+    }
+
+    /** Reconstructs standard SAE J1979 Mode 01 payload bytes when only decoded [values] were supplied. */
+    fun encodeRaw(pid: ObdPid, values: List<ObdValue>): ByteArray {
+        val v = values.firstOrNull()?.value ?: return ByteArray(0)
+        if (!v.isFinite()) return ByteArray(0)
+        fun u8(x: Double) = byteArrayOf(kotlin.math.round(x).toInt().coerceIn(0, 255).toByte())
+        fun u16(x: Double): ByteArray {
+            val w = kotlin.math.round(x).toInt().coerceIn(0, 65535)
+            return byteArrayOf(((w ushr 8) and 0xFF).toByte(), (w and 0xFF).toByte())
+        }
+        return when (pid.pid) {
+            0x04, 0x11, 0x2C, 0x2E, 0x2F, 0x45, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x52, 0x5A, 0x5B, 0x8D ->
+                u8(v * 255.0 / 100.0)
+            0x05, 0x0F, 0x46, 0x5C -> u8(v + 40.0)
+            0x06, 0x07, 0x08, 0x09, 0x2D -> u8((v + 100.0) * 128.0 / 100.0)
+            0x0A -> u8(v / 3.0)
+            0x0B, 0x0D, 0x30, 0x33 -> u8(v)
+            0x0C -> u16(v * 4.0)
+            0x0E -> u8((v + 64.0) * 2.0)
+            0x10 -> u16(v * 100.0)
+            0x1F, 0x21, 0x31, 0x4D, 0x4E, 0x63 -> u16(v)
+            0x42 -> u16(v * 1000.0)
+            0x5E -> u16(v * 20.0)
+            0x61, 0x62, 0x8E -> u8(v + 125.0)
+            else -> ByteArray(0)
+        }
+    }
 }
 
 object Elm327Response {

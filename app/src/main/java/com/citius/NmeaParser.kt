@@ -7,12 +7,20 @@ data class GpsFix(
     val longitude: Double,
     val speedKmh: Double?,
     val utc: String,
-    val receivedNanos: Long
+    val receivedNanos: Long,
+    val courseDeg: Double? = null,
+    val altitudeMeters: Double? = null,
+    val date: String? = null
 )
 
 sealed interface NmeaEvent {
     data class Fix(val value: GpsFix) : NmeaEvent
-    data class Quality(val fixType: Int, val satellites: Int?, val hdop: Double?) : NmeaEvent
+    data class Quality(
+        val fixType: Int,
+        val satellites: Int?,
+        val hdop: Double?,
+        val altitudeMeters: Double? = null
+    ) : NmeaEvent
     data class Invalid(val reason: String) : NmeaEvent
 }
 
@@ -34,10 +42,14 @@ object NmeaParser {
 
         if (kind == "GGA") {
             val quality = fields.getOrNull(6)?.toIntOrNull() ?: 0
+            val altitude = if (quality > 0) {
+                fields.getOrNull(9)?.toDoubleOrNull()?.takeIf { it.isFinite() }
+            } else null
             return NmeaEvent.Quality(
                 quality,
                 fields.getOrNull(7)?.toIntOrNull(),
-                fields.getOrNull(8)?.toDoubleOrNull()
+                fields.getOrNull(8)?.toDoubleOrNull(),
+                altitude
             )
         }
         if (fields.size < 7 || fields[2] != "A") {
@@ -52,7 +64,9 @@ object NmeaParser {
         }
         val knots = fields.getOrNull(7)?.toDoubleOrNull()
         val speed = knots?.takeIf { it.isFinite() && it >= 0 }?.times(1.852)
-        return NmeaEvent.Fix(GpsFix(latitude, longitude, speed, utc, receivedNanos))
+        val course = fields.getOrNull(8)?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..360.0 }
+        val date = fields.getOrNull(9)?.takeIf { it.length == 6 && it.all(Char::isDigit) }
+        return NmeaEvent.Fix(GpsFix(latitude, longitude, speed, utc, receivedNanos, course, null, date))
     }
 
     private fun validUtc(value: String): Boolean {

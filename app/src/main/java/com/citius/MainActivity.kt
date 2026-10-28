@@ -6,11 +6,13 @@ import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -37,6 +39,7 @@ class MainActivity : Activity() {
     private val accent = Color.rgb(232, 112, 69)
     private val good = Color.rgb(183, 232, 169)
     private val handler = Handler(Looper.getMainLooper())
+    private val oxanium by lazy { resources.getFont(R.font.oxanium) }
 
     private lateinit var camera: InstaCamera
     private var gpsClient: BluetoothGpsClient? = null
@@ -60,6 +63,7 @@ class MainActivity : Activity() {
 
     private lateinit var map: WebView
     private lateinit var logButton: Button
+    private lateinit var exportButton: Button
     private lateinit var logStatus: TextView
     private lateinit var gpsButton: Button
     private lateinit var cameraButton: Button
@@ -108,10 +112,17 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         root.addView(header, rowHeight(50))
-        header.addView(label("Citius", 30, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
+        header.addView(label("Citius", 28, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
+        exportButton = actionButton("EXPORT / EMAIL").apply {
+            background = rounded(panel)
+            setOnClickListener { exportClicked() }
+        }
+        header.addView(exportButton, LinearLayout.LayoutParams(dp(118), dp(42)).apply {
+            rightMargin = dp(6)
+        })
         logButton = actionButton("START LOG")
         logButton.setOnClickListener { if (session != null) stopLog() else startLog() }
-        header.addView(logButton, LinearLayout.LayoutParams(dp(130), dp(42)))
+        header.addView(logButton, LinearLayout.LayoutParams(dp(114), dp(42)))
         logStatus = label("", 11, muted)
         root.addView(logStatus, rowHeight(24))
 
@@ -169,7 +180,6 @@ class MainActivity : Activity() {
         root.addView(obdPanel, LinearLayout.LayoutParams(-1, dp(180)).apply { topMargin = dp(8) })
         obdStatus = label("OBD-II / NOT CONNECTED", 11, muted)
         obdValues = label("No OBD data", 11, cream).apply {
-            typeface = Typeface.MONOSPACE
             gravity = Gravity.TOP
         }
         obdPanel.addView(obdStatus, rowHeight(24))
@@ -179,20 +189,52 @@ class MainActivity : Activity() {
     // Logging session
 
     private fun startLog() {
-        val root = File(getExternalFilesDir(null) ?: filesDir, "sessions")
+        if (camera.state.connected && !camera.state.recording) {
+            val buffered = mutableListOf< () -> Unit >()
+            var activeLog: SessionLog? = null
+            camera.timing = InstaCamera.TimingSink { action, before, after, failure ->
+                val current = activeLog
+                if (current != null) current.camera(action, before, after, failure)
+                else buffered += { activeLog?.camera(action, before, after, failure) }
+            }
+            logStatus.text = "Starting camera recording..."
+            logStatus.setTextColor(accent)
+            try {
+                camera.startRecording {
+                    val opened = openSessionLog()
+                    if (opened != null) {
+                        activeLog = opened
+                        buffered.forEach { it() }
+                        buffered.clear()
+                    } else {
+                        camera.timing = null
+                    }
+                }
+            } catch (error: IllegalStateException) {
+                camera.timing = null
+                message(error.message ?: "Command failed")
+                renderLog()
+            }
+            return
+        }
+        val opened = openSessionLog() ?: return
+        camera.timing = InstaCamera.TimingSink(opened::camera)
+    }
+
+    private fun openSessionLog(): SessionLog? {
+        val root = LogFileProvider.sessionsRoot(this)
         val log = try {
             SessionLog.start(root, sessionMetadata())
         } catch (error: Exception) {
             message("Cannot start the log: ${error.message}")
-            return
+            return null
         }
         session = log
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
-        camera.timing = InstaCamera.TimingSink(log::camera)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         logButton.text = "STOP LOG"
-        if (camera.state.connected) runCommand { camera.startRecording() }
         renderLog()
+        return log
     }
 
     private fun stopLog() {
@@ -231,14 +273,105 @@ class MainActivity : Activity() {
         val log = session
         if (log != null) {
             val seconds = (SystemClock.elapsedRealtimeNanos() - sessionStartNanos) / 1_000_000_000L
-            logStatus.text = String.format(Locale.US, "LOGGING %d:%02d:%02d  |  %s%s",
+            logStatus.text = String.format(Locale.US, "LOGGING %d:%02d:%02d  |  %s (.fit + .csv)%s",
                 seconds / 3600, seconds / 60 % 60, seconds % 60, log.dir.name,
                 log.error?.let { "  |  $it" } ?: "")
             logStatus.setTextColor(accent)
         } else {
-            logStatus.text = lastSavedSession?.let { "Saved Android/data/$packageName/files/sessions/$it" }
-                ?: "Not logging. START LOG records GPS, OBD, and camera start/stop."
+            logStatus.text = lastSavedSession?.let {
+                "Saved $it (.fit + .csv) — tap EXPORT / EMAIL to share"
+            } ?: "Not logging. START LOG records VIRB .fit + .csv with camera start/stop."
             logStatus.setTextColor(muted)
+        }
+    }
+
+    private fun exportClicked() {
+        if (session != null) {
+            message("Stop the current log first so the .fit and .csv files are finalized.")
+            return
+        }
+        val sessions = LogFileProvider.sessionsRoot(this)
+            .listFiles { file ->
+                file.isDirectory && (File(file, "${file.name}.fit").isFile || File(file, "${file.name}.csv").isFile)
+            }
+            ?.sortedByDescending { it.name }
+            ?: emptyList()
+        if (sessions.isEmpty()) {
+            message("No recorded sessions yet. Tap START LOG and STOP LOG to record a session first.")
+            return
+        }
+        val preferred = lastSavedSession?.let { name -> sessions.firstOrNull { it.name == name } } ?: sessions.first()
+        showExportOptions(preferred, sessions)
+    }
+
+    private fun showExportOptions(dir: File, allSessions: List<File>) {
+        val fit = File(dir, "${dir.name}.fit")
+        val csv = File(dir, "${dir.name}.csv")
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (fit.isFile && csv.isFile) {
+            actions += "Share / Export Both (.FIT + .CSV)" to {
+                shareFiles(dir.name, listOf(fit, csv), emailOnly = false)
+            }
+            actions += "Email Both (.FIT + .CSV)" to {
+                shareFiles(dir.name, listOf(fit, csv), emailOnly = true)
+            }
+        }
+        if (fit.isFile) {
+            actions += "Export Garmin VIRB .FIT (${fit.length() / 1024} KB)" to {
+                shareFiles(dir.name, listOf(fit), emailOnly = false)
+            }
+        }
+        if (csv.isFile) {
+            actions += "Export .CSV (${csv.length() / 1024} KB)" to {
+                shareFiles(dir.name, listOf(csv), emailOnly = false)
+            }
+        }
+        if (allSessions.size > 1) {
+            actions += "Choose another session (${allSessions.size} available)..." to {
+                val names = allSessions.map { it.name }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle("Select session to export")
+                    .setItems(names) { _, idx -> showExportOptions(allSessions[idx], allSessions) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Export session ${dir.name}")
+            .setItems(actions.map { it.first }.toTypedArray()) { _, idx -> actions[idx].second() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun shareFiles(sessionName: String, files: List<File>, emailOnly: Boolean) {
+        val uris = ArrayList<Uri>(files.map { LogFileProvider.uriForFile(this, sessionName, it.name) })
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = if (files[0].name.endsWith(".csv")) "text/csv" else "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, uris[0])
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            }
+        }
+        intent.putExtra(Intent.EXTRA_SUBJECT, "Citius telemetry log $sessionName")
+        intent.putExtra(
+            Intent.EXTRA_TEXT,
+            "Attached Citius telemetry session $sessionName (${files.joinToString(", ") { it.name }})."
+        )
+        if (emailOnly) {
+            intent.putExtra(Intent.EXTRA_EMAIL, emptyArray<String>())
+        }
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val clip = ClipData.newRawUri(files[0].name, uris[0])
+        for (i in 1 until uris.size) clip.addItem(ClipData.Item(uris[i]))
+        intent.clipData = clip
+        try {
+            startActivity(Intent.createChooser(intent, if (emailOnly) "Email logs" else "Export logs"))
+        } catch (error: Exception) {
+            message("Could not open share sheet: ${error.message}")
         }
     }
 
@@ -262,6 +395,7 @@ class MainActivity : Activity() {
                 log?.nmea(received, line)
                 val event = NmeaParser.parse(line, received)
                 if (event is NmeaEvent.Fix) log?.fix(event.value)
+                if (event is NmeaEvent.Quality) log?.quality(event)
                 if (event != null) runOnUiThread { if (gpsClient === client) showNmea(event) }
             }
         )
@@ -428,7 +562,7 @@ class MainActivity : Activity() {
                         sample.hz != null -> String.format(Locale.US, "%.1fHz", sample.hz)
                         else -> ""
                     }
-                    appendLine(String.format(Locale.US, "%-22s %12s %6s", field.label, shown, rate).trimEnd())
+                    appendLine("${field.label}: $shown" + if (rate.isEmpty()) "" else "  |  $rate")
                 }
             }
         }.trimEnd()
@@ -529,7 +663,7 @@ class MainActivity : Activity() {
             textSize = sp.toFloat()
             setTextColor(color)
             gravity = Gravity.CENTER_VERTICAL
-            typeface = Typeface.create(if (heading) "serif" else "sans-serif-condensed",
+            typeface = Typeface.create(oxanium,
                 if (heading) Typeface.BOLD else Typeface.NORMAL)
         }
 

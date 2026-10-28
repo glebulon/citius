@@ -26,10 +26,14 @@ class BluetoothGpsClient(
         worker = Thread({
             try {
                 onStatus("Connecting to ${device.name ?: "GPS"}...")
-                val connection = device.createRfcommSocketToServiceRecord(SERIAL_PORT)
+                val connection = device.createInsecureRfcommSocketToServiceRecord(SERIAL_PORT)
                 socket = connection
                 connection.connect()
                 if (!active) return@Thread
+                // XGPS160 stays silent on SPP until the host sends a command;
+                // SkyPro sends a firmware-version query ~1.5 s after connect.
+                connection.outputStream.write(XgpsProtocol.command(XgpsProtocol.CMD_FIRMWARE_VERSION))
+                connection.outputStream.flush()
                 onStatus("GPS connected; waiting for valid NMEA RMC fixes")
                 val line = ByteArrayOutputStream(128)
                 val input = BufferedInputStream(connection.inputStream, 1024)

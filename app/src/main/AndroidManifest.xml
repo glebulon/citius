@@ -36,7 +36,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Citius"
-        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:theme="@style/Theme.Citius"
         android:usesCleartextTraffic="false"
         tools:replace="android:label,android:allowBackup">
         <!-- configChanges keeps Bluetooth connections and the log alive across rotation. -->
@@ -49,5 +49,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <provider
+            android:name=".LogFileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

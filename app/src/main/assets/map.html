@@ -4,14 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
   <style>
+    @font-face { font-family: 'Oxanium'; font-weight: 400;
+      src: url('oxanium-regular.ttf') format('truetype'); }
+    @font-face { font-family: 'Oxanium'; font-weight: 700;
+      src: url('oxanium-bold.ttf') format('truetype'); }
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #dce5df; }
     canvas { display: block; width: 100%; height: 100%; touch-action: none; }
-    .badge, .controls, .credit { position: absolute; font: 12px sans-serif; }
+    .badge, .controls, .credit { position: absolute; font: 12px 'Oxanium', sans-serif; }
     .badge { top: 12px; left: 12px; padding: 8px 11px; color: #102321;
       background: #f6f4e9ee; border-radius: 5px; font-weight: bold; }
     .controls { top: 12px; right: 12px; display: grid; gap: 5px; }
     button { width: 40px; height: 40px; border: 0; border-radius: 5px;
-      color: #f7f4e8; background: #163734; font-size: 23px; }
+      color: #f7f4e8; background: #163734; font-size: 23px;
+      font-family: 'Oxanium', sans-serif; }
     button.follow { font-size: 17px; background: #d95c35; }
     .credit { bottom: 0; right: 0; padding: 4px 6px; background: #ffffffe8; }
     .credit a { color: #164e76; }

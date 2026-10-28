@@ -38,6 +38,9 @@ object Csv {
  * Writes are queued to a background thread and flushed about once per second.
  */
 class SessionLog private constructor(val dir: File, private val start: PhoneStamp) : Closeable {
+    val fitFile: File = File(dir, "${dir.name}.fit")
+    val csvFile: File = File(dir, "${dir.name}.csv")
+
     private enum class Table(val file: String, val header: String) {
         NMEA("nmea.csv", "elapsed_ns,phone_utc_ms,sentence"),
         GPS("gps.csv", "elapsed_ns,phone_utc_ms,gps_utc,latitude,longitude,speed_kmh"),
@@ -50,6 +53,11 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "session-log").apply { isDaemon = true } }
     // Touched only on the executor thread.
     private val writers = HashMap<Table, BufferedWriter>()
+    private var unifiedCsvWriter: BufferedWriter? = null
+    private var fitWriter: FitWriter? = null
+    private var latestAltitudeMeters: Double? = null
+    private var latestSatellites: Int? = null
+    private var latestHdop: Double? = null
     private var finished = false
     private var lastFlushNs = 0L
 
@@ -58,58 +66,144 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
     @Volatile var error: String? = null
         private set
 
+    init {
+        enqueue {
+            fitWriter = FitWriter(fitFile, start.epochMs)
+            unifiedCsvWriter = csvFile.bufferedWriter().apply {
+                write(UNIFIED_CSV_HEADER)
+                write("\n")
+            }
+        }
+    }
+
     fun utcMs(elapsedNs: Long) = start.epochMs + Math.floorDiv(elapsedNs - start.elapsedNs, 1_000_000L)
 
     fun nmea(elapsedNs: Long, sentence: String) =
         append(Table.NMEA, Csv.row(listOf(elapsedNs, utcMs(elapsedNs), sentence)))
 
-    fun fix(fix: GpsFix) = append(Table.GPS, Csv.row(listOf(
-        fix.receivedNanos, utcMs(fix.receivedNanos), fix.utc, fix.latitude, fix.longitude, fix.speedKmh)))
+    fun quality(quality: NmeaEvent.Quality) = enqueue {
+        latestSatellites = quality.satellites
+        latestHdop = quality.hdop
+        if (quality.altitudeMeters != null) latestAltitudeMeters = quality.altitudeMeters
+    }
+
+    fun fix(fix: GpsFix) {
+        val t = fix.receivedNanos
+        val utc = utcMs(t)
+        val iso = Instant.ofEpochMilli(utc).toString()
+        append(Table.GPS, Csv.row(listOf(t, utc, fix.utc, fix.latitude, fix.longitude, fix.speedKmh)))
+        enqueue {
+            val alt = fix.altitudeMeters ?: latestAltitudeMeters
+            writeUnifiedCsv(
+                Csv.row(
+                    listOf(
+                        t, utc, iso, "gps", fix.utc,
+                        fix.latitude, fix.longitude, alt, fix.speedKmh, fix.courseDeg,
+                        latestSatellites, latestHdop,
+                        null, null, null, null, null,
+                        null, null, null
+                    )
+                )
+            )
+            fitWriter?.writeGps(fix, utc, alt)
+        }
+    }
 
     fun obd(sample: ObdSample) {
         if (sample.values.isEmpty()) return
         val t = sample.receivedNanos
+        val utc = utcMs(t)
+        val iso = Instant.ofEpochMilli(utc).toString()
         val pid = "%02X".format(sample.pid.pid)
         val latency = String.format(Locale.US, "%.1f", sample.latencyMs)
         append(Table.OBD, sample.values.joinToString("\n") {
-            Csv.row(listOf(t, utcMs(t), pid, it.field.label, it.value, it.field.unit, latency))
+            Csv.row(listOf(t, utc, pid, it.field.label, it.value, it.field.unit, latency))
         })
+        val unifiedLines = sample.values.joinToString("\n") {
+            Csv.row(
+                listOf(
+                    t, utc, iso, "obd", null,
+                    null, null, null, null, null,
+                    null, null,
+                    pid, it.field.label, it.value, it.field.unit, latency,
+                    null, null, null
+                )
+            )
+        }
+        enqueue {
+            writeUnifiedCsv(unifiedLines)
+            fitWriter?.writeObd(sample, utc)
+        }
     }
 
-    fun camera(action: String, before: PhoneStamp, after: PhoneStamp, failure: Throwable?) =
+    fun camera(action: String, before: PhoneStamp, after: PhoneStamp, failure: Throwable?) {
+        val outcome = if (failure == null) "ok" else "error"
+        val detail = failure?.let { it.message ?: it.javaClass.simpleName } ?: ""
         append(Table.CAMERA, Csv.row(listOf(
             action, before.elapsedNs, before.epochMs, after.elapsedNs, after.epochMs,
             String.format(Locale.US, "%.3f", (after.elapsedNs - before.elapsedNs) / 1e6),
-            if (failure == null) "ok" else "error",
-            failure?.let { it.message ?: it.javaClass.simpleName } ?: "")))
+            outcome,
+            detail)))
+        val utc = utcMs(after.elapsedNs)
+        val iso = Instant.ofEpochMilli(utc).toString()
+        val unifiedRow = Csv.row(
+            listOf(
+                after.elapsedNs, utc, iso, "camera", null,
+                null, null, null, null, null,
+                null, null,
+                null, null, null, null, null,
+                action, outcome, detail
+            )
+        )
+        enqueue {
+            writeUnifiedCsv(unifiedRow)
+            fitWriter?.writeCameraEvent(action, utc, failure == null)
+        }
+    }
 
     fun event(source: String, message: String, elapsedNs: Long = SystemClock.elapsedRealtimeNanos()) =
         append(Table.EVENTS, Csv.row(listOf(elapsedNs, utcMs(elapsedNs), source, message)))
 
-    private fun append(table: Table, lines: String) {
+    private fun append(table: Table, lines: String) = enqueue { write(table, lines) }
+
+    private fun enqueue(task: () -> Unit) {
         if (closed) return
         try {
-            executor.execute { write(table, lines) }
+            executor.execute {
+                if (finished) return@execute
+                try {
+                    task()
+                    maybeFlush()
+                } catch (e: Exception) {
+                    error = "Log write failed: ${e.message ?: e.javaClass.simpleName}"
+                }
+            }
         } catch (_: RejectedExecutionException) {
             // Closed concurrently.
         }
     }
 
     private fun write(table: Table, lines: String) {
-        if (finished) return
-        try {
-            val out = writers.getOrPut(table) {
-                File(dir, table.file).bufferedWriter().apply { write(table.header); write("\n") }
-            }
-            out.write(lines)
-            out.write("\n")
-            val now = System.nanoTime()
-            if (now - lastFlushNs > 1_000_000_000L) {
-                writers.values.forEach { it.flush() }
-                lastFlushNs = now
-            }
-        } catch (e: Exception) {
-            error = "Log write failed: ${e.message ?: e.javaClass.simpleName}"
+        val out = writers.getOrPut(table) {
+            File(dir, table.file).bufferedWriter().apply { write(table.header); write("\n") }
+        }
+        out.write(lines)
+        out.write("\n")
+    }
+
+    private fun writeUnifiedCsv(lines: String) {
+        val out = unifiedCsvWriter ?: return
+        out.write(lines)
+        out.write("\n")
+    }
+
+    private fun maybeFlush() {
+        val now = System.nanoTime()
+        if (now - lastFlushNs > 1_000_000_000L) {
+            writers.values.forEach { it.flush() }
+            unifiedCsvWriter?.flush()
+            fitWriter?.flush()
+            lastFlushNs = now
         }
     }
 
@@ -120,6 +214,10 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
             finished = true
             writers.values.forEach { runCatching { it.close() } }
             writers.clear()
+            runCatching { unifiedCsvWriter?.close() }
+            unifiedCsvWriter = null
+            runCatching { fitWriter?.close() }
+            fitWriter = null
         }
         executor.shutdown()
         executor.awaitTermination(3, TimeUnit.SECONDS)
@@ -127,6 +225,9 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
 
     companion object {
         private val FOLDER_NAME = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US)
+        const val UNIFIED_CSV_HEADER =
+            "elapsed_ns,phone_utc_ms,iso_utc,source,gps_utc,latitude,longitude,altitude_m,speed_kmh,heading_deg," +
+                "satellites,hdop,obd_pid,obd_channel,obd_value,obd_unit,obd_latency_ms,camera_action,camera_outcome,detail"
 
         fun start(root: File, metadata: Map<String, String>, now: PhoneStamp = PhoneStamp.now()): SessionLog {
             val base = LocalDateTime.ofInstant(Instant.ofEpochMilli(now.epochMs), ZoneId.systemDefault())

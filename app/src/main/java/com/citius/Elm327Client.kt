@@ -12,7 +12,8 @@ data class ObdSample(
     val values: List<ObdValue>,
     val receivedNanos: Long,
     val latencyMs: Double,
-    val hz: Double?
+    val hz: Double?,
+    val rawBytes: ByteArray = ByteArray(0)
 )
 
 data class ObdAdapterInfo(val adapter: String, val protocol: String, val pids: List<ObdPid>)
@@ -20,7 +21,7 @@ data class ObdAdapterInfo(val adapter: String, val protocol: String, val pids: L
 class NoEcuResponseException(message: String) : IOException(message)
 
 sealed interface ObdRead {
-    data class Values(val values: List<ObdValue>) : ObdRead
+    data class Values(val values: List<ObdValue>, val rawBytes: ByteArray = ByteArray(0)) : ObdRead
     data class Failed(val reason: String) : ObdRead
 }
 
@@ -59,7 +60,7 @@ class Elm327Session(private val send: (command: String, timeoutMs: Long) -> Stri
     fun read(pid: ObdPid): ObdRead {
         val response = send(pid.command, 2000)
         val values = ObdPids.decode(pid, response)
-        return if (values != null) ObdRead.Values(values)
+        return if (values != null) ObdRead.Values(values, ObdPids.rawBytes(pid, response))
         else ObdRead.Failed(Elm327Response.error(response) ?: "unexpected reply")
     }
 }
@@ -145,7 +146,9 @@ class Elm327Client(
                     val received = SystemClock.elapsedRealtimeNanos()
                     failures.remove(pid)
                     val hz = meters.getOrPut(pid) { ObdRateMeter() }.add(received)
-                    listener.onSample(ObdSample(pid, result.values, received, (received - started) / 1e6, hz))
+                    listener.onSample(
+                        ObdSample(pid, result.values, received, (received - started) / 1e6, hz, result.rawBytes)
+                    )
                 }
                 is ObdRead.Failed -> {
                     val count = (failures[pid] ?: 0) + 1

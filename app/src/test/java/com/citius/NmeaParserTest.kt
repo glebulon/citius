@@ -13,11 +13,13 @@ class NmeaParserTest {
     }
 
     @Test fun acceptsValidCoordinatesAndSpeed() {
-        val line = sentence("GPRMC,131058.800,A,6100.1624,N,02425.1196,E,20.0,0.0,010126,,,A")
+        val line = sentence("GPRMC,131058.800,A,6100.1624,N,02425.1196,E,20.0,185.5,010126,,,A")
         val fix = (NmeaParser.parse(line, 123L) as NmeaEvent.Fix).value
         assertEquals(61.0027066667, fix.latitude, 0.000001)
         assertEquals(24.41866, fix.longitude, 0.000001)
         assertEquals(37.04, fix.speedKmh!!, 0.001)
+        assertEquals(185.5, fix.courseDeg!!, 0.001)
+        assertEquals("010126", fix.date)
         assertEquals(123L, fix.receivedNanos)
     }
 
@@ -59,5 +61,6 @@ class NmeaParserTest {
         assertEquals(1, event.fixType)
         assertEquals(9, event.satellites)
         assertEquals(1.12, event.hdop!!, 0.001)
+        assertEquals(89.4, event.altitudeMeters!!, 0.001)
     }
 }

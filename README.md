@@ -38,12 +38,18 @@ the files. GPS and OBD are written only while logging. Each folder is
 
 | File | Contents |
 |---|---|
+| `<session>.fit` | Garmin VIRB X compatible FIT activity file with 10 Hz `gps_metadata`, `record`, `obdii_data`, and `camera_event` messages |
+| `<session>.csv` | Unified chronological CSV combining GPS fixes, OBD-II channels, and camera start/stop events |
 | `session.txt` | wall-clock and monotonic anchor, app, phone, connected devices |
 | `nmea.csv` | every raw NMEA sentence received |
 | `gps.csv` | validated RMC fixes: GPS UTC, latitude, longitude, speed |
 | `obd.csv` | one row per decoded channel: PID, channel, value, unit, request latency |
 | `camera.csv` | phone timestamps before and after each start/stop SDK call, with outcome |
 | `events.csv` | connection and status messages from GPS, OBD, and camera |
+
+Tap **EXPORT / EMAIL** in the app header after stopping a session to share or
+email both `<session>.fit` and `<session>.csv` (or either file individually)
+via Android's share sheet or email client.
 
 Every row has `elapsed_ns`, the phone's monotonic `elapsedRealtimeNanos`
 clock, which all files share. `phone_utc_ms` is derived from the single anchor

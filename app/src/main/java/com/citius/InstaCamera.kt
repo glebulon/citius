@@ -106,7 +106,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             device.connect(target, true).getOrThrow()
             check(device.isConnected()) { "Camera did not confirm the connection" }
             val name = device.system.getCameraType().getOrNull()?.toString() ?: target.name ?: "Insta360"
-            val working = device.capture.isWorking()
+            val capture = device.capture
+            val working = capture.isWorking()
+            if (!working) {
+                capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
+                capture.syncAllParams()
+            }
             update {
                 copy(connected = true, name = name, recording = working,
                     status = if (working) "Recording" else "Connected")
@@ -114,14 +119,24 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         }
     }
 
-    fun startRecording() {
+    /** [onStarted] runs on the main thread right after `startCapture` finishes. */
+    fun startRecording(onStarted: () -> Unit = {}) {
         val device = connectedCamera()
-        if (state.recording) return
+        if (state.recording) {
+            onStarted()
+            return
+        }
         task("Starting video recording") {
             val capture = device.capture
-            capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
-            capture.syncAllParams()
-            timed("startCapture") { capture.startCapture() }
+            if (capture.functionMode.getValue().getOrNull() != FunctionMode.VIDEO_NORMAL) {
+                capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
+                capture.syncAllParams()
+            }
+            try {
+                timed("startCapture") { capture.startCapture() }
+            } finally {
+                main.post(onStarted)
+            }
             val working = timed("start_isWorking") { capture.isWorking() }
             update {
                 copy(recording = working,
