@@ -66,6 +66,7 @@ class MainActivity : Activity() {
     private lateinit var map: WebView
     private lateinit var logButton: Button
     private lateinit var exportButton: Button
+    private lateinit var sessionsButton: Button
     private lateinit var logStatus: TextView
     private lateinit var gpsButton: Button
     private lateinit var cameraButton: Button
@@ -125,8 +126,18 @@ class MainActivity : Activity() {
         logButton = actionButton("START LOG")
         logButton.setOnClickListener { if (session != null) stopLog() else startLog() }
         header.addView(logButton, LinearLayout.LayoutParams(dp(114), dp(42)))
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        root.addView(statusRow, rowHeight(36))
         logStatus = label("", 11, muted)
-        root.addView(logStatus, rowHeight(24))
+        statusRow.addView(logStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        sessionsButton = actionButton("SESSIONS").apply {
+            background = rounded(panel)
+            setOnClickListener { sessionsClicked() }
+        }
+        statusRow.addView(sessionsButton, LinearLayout.LayoutParams(dp(108), dp(30)))
 
         val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         root.addView(controls, rowHeight(50))
@@ -272,6 +283,8 @@ class MainActivity : Activity() {
     )
 
     private fun renderLog() {
+        val saved = LogFileProvider.sessionsRoot(this).listFiles { it.isDirectory }?.size ?: 0
+        sessionsButton.text = "SESSIONS ($saved)"
         val log = session
         if (log != null) {
             val seconds = (SystemClock.elapsedRealtimeNanos() - sessionStartNanos) / 1_000_000_000L
@@ -292,12 +305,9 @@ class MainActivity : Activity() {
             message("Stop the current log first so the .fit and .csv files are finalized.")
             return
         }
-        val sessions = LogFileProvider.sessionsRoot(this)
-            .listFiles { file ->
-                file.isDirectory && (File(file, "${file.name}.fit").isFile || File(file, "${file.name}.csv").isFile)
-            }
-            ?.sortedByDescending { it.name }
-            ?: emptyList()
+        val sessions = SessionStore.list(LogFileProvider.sessionsRoot(this))
+            .filter { it.hasData }
+            .map { it.dir }
         if (sessions.isEmpty()) {
             message("No recorded sessions yet. Tap START LOG and STOP LOG to record a session first.")
             return
@@ -306,28 +316,127 @@ class MainActivity : Activity() {
         showExportOptions(preferred, sessions)
     }
 
+    private fun sessionsClicked() {
+        val active = session?.dir
+        val sessions = SessionStore.list(LogFileProvider.sessionsRoot(this))
+            .filter { it.dir != active }
+        if (sessions.isEmpty()) {
+            message(
+                if (session != null) "Only the active session exists; stop logging to manage it."
+                else "No stored sessions yet. Tap START LOG and STOP LOG to record one."
+            )
+            return
+        }
+        val checked = BooleanArray(sessions.size)
+        sessions.indexOfFirst { it.name == lastSavedSession }
+            .takeIf { it >= 0 }
+            ?.let { checked[it] = true }
+        showSessionManager(sessions, checked)
+    }
+
+    private fun showSessionManager(sessions: List<SessionStore.Info>, checked: BooleanArray) {
+        val items = sessions.map {
+            "${it.name}   ${SessionStore.formatSize(it.sizeBytes)}" +
+                if (it.hasData) "" else "  (incomplete)"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Stored sessions (${sessions.size})")
+            .setMultiChoiceItems(items, checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setPositiveButton("EXPORT") { _, _ -> exportSelected(sessions, checked) }
+            .setNeutralButton("DELETE") { _, _ -> deleteSelected(sessions, checked) }
+            .setNegativeButton("CLOSE", null)
+            .show()
+    }
+
+    private fun exportSelected(sessions: List<SessionStore.Info>, checked: BooleanArray) {
+        val chosen = sessions.filterIndexed { i, s -> checked[i] && s.hasData }
+        when {
+            chosen.size == 1 -> showExportOptions(chosen[0].dir, sessions.map { it.dir })
+            chosen.size > 1 -> shareFiles(chosen.flatMap { it.shareable }, emailOnly = false)
+            checked.any() -> message("Selected sessions have no .fit or .csv files yet.")
+            else -> {
+                val all = sessions.filter { it.hasData }
+                if (all.isEmpty()) {
+                    message("No completed sessions to export.")
+                } else {
+                    AlertDialog.Builder(this)
+                        .setMessage("Export all ${all.size} stored sessions?")
+                        .setPositiveButton("EXPORT ALL") { _, _ ->
+                            shareFiles(all.flatMap { it.shareable }, emailOnly = false)
+                        }
+                        .setNegativeButton("Cancel") { _, _ -> showSessionManager(sessions, checked) }
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun deleteSelected(sessions: List<SessionStore.Info>, checked: BooleanArray) {
+        val chosen = sessions.filterIndexed { i, _ -> checked[i] }
+        if (chosen.isEmpty()) {
+            message("Check the sessions to delete first.")
+            showSessionManager(sessions, checked)
+            return
+        }
+        confirmDelete(
+            chosen.map { it.dir },
+            onCancel = { showSessionManager(sessions, checked) },
+            onDeleted = {
+                val remaining = SessionStore.list(LogFileProvider.sessionsRoot(this))
+                    .filter { it.dir != session?.dir }
+                if (remaining.isEmpty()) message("All sessions deleted.")
+                else showSessionManager(remaining, BooleanArray(remaining.size))
+            }
+        )
+    }
+
+    private fun confirmDelete(dirs: List<File>, onCancel: () -> Unit = {}, onDeleted: () -> Unit = {}) {
+        val names = dirs.take(10).joinToString("\n") { it.name } +
+            if (dirs.size > 10) "\n…and ${dirs.size - 10} more" else ""
+        AlertDialog.Builder(this)
+            .setTitle("Delete ${dirs.size} session${if (dirs.size == 1) "" else "s"}?")
+            .setMessage("This permanently removes:\n$names")
+            .setPositiveButton("DELETE") { _, _ ->
+                deleteSessions(dirs)
+                onDeleted()
+            }
+            .setNegativeButton("Cancel") { _, _ -> onCancel() }
+            .show()
+    }
+
+    private fun deleteSessions(dirs: List<File>) {
+        val root = LogFileProvider.sessionsRoot(this)
+        val failed = dirs.count { !SessionStore.delete(root, it) }
+        if (dirs.any { it.name == lastSavedSession }) lastSavedSession = null
+        renderLog()
+        if (failed > 0) message("Could not delete $failed session${if (failed == 1) "" else "s"}.")
+    }
+
     private fun showExportOptions(dir: File, allSessions: List<File>) {
         val fit = File(dir, "${dir.name}.fit")
         val csv = File(dir, "${dir.name}.csv")
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (fit.isFile && csv.isFile) {
             actions += "Share / Export Both (.FIT + .CSV)" to {
-                shareFiles(dir.name, listOf(fit, csv), emailOnly = false)
+                shareFiles(listOf(fit, csv), emailOnly = false)
             }
             actions += "Email Both (.FIT + .CSV)" to {
-                shareFiles(dir.name, listOf(fit, csv), emailOnly = true)
+                shareFiles(listOf(fit, csv), emailOnly = true)
             }
         }
         if (fit.isFile) {
             actions += "Export Garmin VIRB .FIT (${fit.length() / 1024} KB)" to {
-                shareFiles(dir.name, listOf(fit), emailOnly = false)
+                shareFiles(listOf(fit), emailOnly = false)
             }
         }
         if (csv.isFile) {
             actions += "Export .CSV (${csv.length() / 1024} KB)" to {
-                shareFiles(dir.name, listOf(csv), emailOnly = false)
+                shareFiles(listOf(csv), emailOnly = false)
             }
             actions += "Export RaceRender .CSV" to { exportRaceRender(dir) }
+        }
+        actions += "Delete this session" to {
+            confirmDelete(listOf(dir), onCancel = { showExportOptions(dir, allSessions) })
         }
         if (allSessions.size > 1) {
             actions += "Choose another session (${allSessions.size} available)..." to {
@@ -351,15 +460,21 @@ class MainActivity : Activity() {
             val result = runCatching { RaceRenderCsv.export(dir) }
             runOnUiThread {
                 result.fold(
-                    { shareFiles(dir.name, listOf(it), emailOnly = false) },
+                    { shareFiles(listOf(it), emailOnly = false) },
                     { message("RaceRender export failed: ${it.message ?: it.javaClass.simpleName}") }
                 )
             }
         }
     }
 
-    private fun shareFiles(sessionName: String, files: List<File>, emailOnly: Boolean) {
-        val uris = ArrayList<Uri>(files.map { LogFileProvider.uriForFile(this, sessionName, it.name) })
+    private fun shareFiles(files: List<File>, emailOnly: Boolean) {
+        if (files.isEmpty()) return
+        val uris = ArrayList<Uri>(files.map {
+            LogFileProvider.uriForFile(this, it.parentFile!!.name, it.name)
+        })
+        val sessionNames = files.mapTo(LinkedHashSet()) { it.parentFile!!.name }
+        val subject = if (sessionNames.size == 1) "Citius telemetry log ${sessionNames.first()}"
+            else "Citius telemetry logs (${sessionNames.size} sessions)"
         val intent = if (uris.size == 1) {
             Intent(Intent.ACTION_SEND).apply {
                 type = if (files[0].name.endsWith(".csv")) "text/csv" else "application/octet-stream"
@@ -371,10 +486,10 @@ class MainActivity : Activity() {
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             }
         }
-        intent.putExtra(Intent.EXTRA_SUBJECT, "Citius telemetry log $sessionName")
+        intent.putExtra(Intent.EXTRA_SUBJECT, subject)
         intent.putExtra(
             Intent.EXTRA_TEXT,
-            "Attached Citius telemetry session $sessionName (${files.joinToString(", ") { it.name }})."
+            "Attached Citius telemetry files: ${files.joinToString(", ") { it.name }}."
         )
         if (emailOnly) {
             intent.putExtra(Intent.EXTRA_EMAIL, emptyArray<String>())

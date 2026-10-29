@@ -1,0 +1,87 @@
+package com.citius
+
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class SessionStoreTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private fun session(name: String, files: Map<String, String>): File {
+        val dir = File(tmp.root, name)
+        dir.mkdirs()
+        files.forEach { (fileName, content) -> File(dir, fileName).writeText(content) }
+        return dir
+    }
+
+    @Test
+    fun listsSessionsNewestFirstWithSizes() {
+        session("20261020-090000", mapOf("20261020-090000.fit" to "aa", "20261020-090000.csv" to "bbb"))
+        session("20261028-143052", mapOf("20261028-143052.fit" to "cccc"))
+        File(tmp.root, "stray-file.csv").writeText("not a session")
+
+        val sessions = SessionStore.list(tmp.root)
+        assertEquals(listOf("20261028-143052", "20261020-090000"), sessions.map { it.name })
+        assertEquals(4L, sessions[0].sizeBytes)
+        assertEquals(5L, sessions[1].sizeBytes)
+        assertEquals(1, sessions[0].fileCount)
+        assertTrue(sessions.all { it.hasData })
+    }
+
+    @Test
+    fun incompleteSessionsHaveNoShareableFiles() {
+        session("20261028-143052", mapOf("session.txt" to "start_utc=…"))
+        val info = SessionStore.list(tmp.root).single()
+        assertFalse(info.hasData)
+        assertTrue(info.shareable.isEmpty())
+        assertNull(info.fit)
+        assertNull(info.csv)
+    }
+
+    @Test
+    fun shareableContainsFitAndCsv() {
+        val dir = session(
+            "20261028-143052",
+            mapOf(
+                "20261028-143052.fit" to "f",
+                "20261028-143052.csv" to "c",
+                "gps.csv" to "internal table, not shared"
+            )
+        )
+        val info = SessionStore.list(tmp.root).single()
+        assertEquals(listOf("${dir.name}.fit", "${dir.name}.csv"), info.shareable.map { it.name })
+    }
+
+    @Test
+    fun deletesSessionInsideRoot() {
+        val dir = session("20261028-143052", mapOf("20261028-143052.fit" to "f", "session.txt" to "s"))
+        assertTrue(SessionStore.delete(tmp.root, dir))
+        assertFalse(dir.exists())
+        assertTrue(SessionStore.list(tmp.root).isEmpty())
+    }
+
+    @Test
+    fun refusesToDeleteOutsideRoot() {
+        val dir = session("20261028-143052", mapOf("session.txt" to "s"))
+        val nested = File(dir, "nested")
+        nested.mkdirs()
+        File(nested, "keep.txt").writeText("keep")
+        assertFalse(SessionStore.delete(tmp.root, nested))
+        assertTrue(nested.exists())
+        assertFalse(SessionStore.delete(tmp.root, tmp.root))
+        assertTrue(tmp.root.exists())
+        assertTrue(dir.exists())
+    }
+
+    @Test
+    fun formatsSizes() {
+        assertEquals("512 B", SessionStore.formatSize(512))
+        assertEquals("42 KB", SessionStore.formatSize(42_400))
+        assertEquals("3.5 MB", SessionStore.formatSize(3_500_000))
+    }
+}
