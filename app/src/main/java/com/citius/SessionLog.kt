@@ -4,6 +4,7 @@ import android.os.SystemClock
 import java.io.BufferedWriter
 import java.io.Closeable
 import java.io.File
+import java.io.Reader
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -22,6 +23,42 @@ data class PhoneStamp(val epochMs: Long, val elapsedNs: Long) {
 
 object Csv {
     fun row(values: List<Any?>): String = values.joinToString(",") { field(it) }
+
+    /** Parses RFC 4180-style records, including quoted fields that span lines. */
+    fun forEachRecord(reader: Reader, action: (List<String>) -> Unit) {
+        val input = reader.buffered()
+        val fields = ArrayList<String>()
+        val field = StringBuilder()
+        var inQuotes = false
+        var pending = false
+        while (true) {
+            val c = input.read()
+            if (c == -1) break
+            val ch = c.toChar()
+            if (inQuotes) {
+                if (ch == '"') {
+                    input.mark(1)
+                    if (input.read() == '"'.code) field.append('"') else { inQuotes = false; input.reset() }
+                } else field.append(ch)
+                continue
+            }
+            when (ch) {
+                '"' -> { inQuotes = true; pending = true }
+                ',' -> { fields += field.toString(); field.setLength(0); pending = true }
+                '\r' -> {}
+                '\n' -> if (pending) {
+                    fields += field.toString()
+                    action(fields.toList())
+                    fields.clear(); field.setLength(0); pending = false
+                }
+                else -> { field.append(ch); pending = true }
+            }
+        }
+        if (pending) {
+            fields += field.toString()
+            action(fields.toList())
+        }
+    }
 
     private fun field(value: Any?): String {
         val text = value?.toString() ?: ""

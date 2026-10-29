@@ -31,6 +31,7 @@ import android.widget.TextView
 import com.arashivision.inskmp.insble.data.BleDeviceCore
 import java.io.File
 import java.util.Locale
+import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private val background = Color.rgb(17, 37, 35)
@@ -326,6 +327,7 @@ class MainActivity : Activity() {
             actions += "Export .CSV (${csv.length() / 1024} KB)" to {
                 shareFiles(dir.name, listOf(csv), emailOnly = false)
             }
+            actions += "Export RaceRender .CSV" to { exportRaceRender(dir) }
         }
         if (allSessions.size > 1) {
             actions += "Choose another session (${allSessions.size} available)..." to {
@@ -342,6 +344,18 @@ class MainActivity : Activity() {
             .setItems(actions.map { it.first }.toTypedArray()) { _, idx -> actions[idx].second() }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun exportRaceRender(dir: File) {
+        thread(name = "racerender-export") {
+            val result = runCatching { RaceRenderCsv.export(dir) }
+            runOnUiThread {
+                result.fold(
+                    { shareFiles(dir.name, listOf(it), emailOnly = false) },
+                    { message("RaceRender export failed: ${it.message ?: it.javaClass.simpleName}") }
+                )
+            }
+        }
     }
 
     private fun shareFiles(sessionName: String, files: List<File>, emailOnly: Boolean) {

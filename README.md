@@ -49,7 +49,13 @@ the files. GPS and OBD are written only while logging. Each folder is
 
 Tap **EXPORT / EMAIL** in the app header after stopping a session to share or
 email both `<session>.fit` and `<session>.csv` (or either file individually)
-via Android's share sheet or email client.
+via Android's share sheet or email client. **Export RaceRender .CSV** builds
+`<session>-racerender.csv` from the unified CSV in
+[RaceRender's data format](https://racerender.com/Developer/DataFormat.html):
+`Time` in seconds since log start, `GPS_Update`, position, altitude, speed (MPH),
+heading, `X`/`Y` g (longitudinal/lateral, derived from GPS), `OBD_Update`, and one
+`*OBD` column per OBD channel. Camera start/stop times are listed as `#` comment
+lines to help sync video.
 
 Every row has `elapsed_ns`, the phone's monotonic `elapsedRealtimeNanos`
 clock, which all files share. `phone_utc_ms` is derived from the single anchor
