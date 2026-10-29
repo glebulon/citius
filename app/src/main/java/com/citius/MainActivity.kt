@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -42,7 +43,7 @@ class MainActivity : Activity() {
     private val oxanium by lazy { resources.getFont(R.font.oxanium) }
 
     private lateinit var camera: InstaCamera
-    private var gpsClient: BluetoothGpsClient? = null
+    private var gpsClient: GpsClient? = null
     private var obdClient: Elm327Client? = null
     @Volatile private var session: SessionLog? = null
     private var sessionStartNanos = 0L
@@ -391,17 +392,44 @@ class MainActivity : Activity() {
                 runOnUiThread { if (gpsClient === client) gpsStatus.text = "GPS / $status" }
             },
             { line, received ->
-                val log = session
-                log?.nmea(received, line)
-                val event = NmeaParser.parse(line, received)
-                if (event is NmeaEvent.Fix) log?.fix(event.value)
-                if (event is NmeaEvent.Quality) log?.quality(event)
-                if (event != null) runOnUiThread { if (gpsClient === client) showNmea(event) }
+                session?.nmea(received, line)
+                NmeaParser.parse(line, received)?.let { handleGpsEvent(client, it) }
             }
         )
         gpsClient = client
         gpsButton.text = "DISCONNECT GPS"
         client.connect()
+    }
+
+    private fun connectInternalGps() {
+        disconnectGps()
+        rateMeter = GpsRateMeter()
+        rejected = 0
+        lastFixNanos = 0
+        lastFix = null
+        gpsName = "Phone GPS (internal)"
+        val manager = getSystemService(LocationManager::class.java)
+        if (manager == null) {
+            message("This phone does not have a location service.")
+            return
+        }
+        lateinit var client: InternalGpsClient
+        client = InternalGpsClient(manager,
+            { status ->
+                session?.event("gps", status)
+                runOnUiThread { if (gpsClient === client) gpsStatus.text = "GPS / $status" }
+            },
+            { event -> handleGpsEvent(client, event) })
+        gpsClient = client
+        gpsButton.text = "DISCONNECT GPS"
+        client.connect()
+    }
+
+    private fun handleGpsEvent(client: GpsClient, event: NmeaEvent) {
+        val log = session
+        if (event is NmeaEvent.Fix) log?.fix(event.value)
+        if (event is NmeaEvent.Quality) log?.quality(event)
+        runOnUiThread { if (gpsClient === client) showNmea(event) }
     }
 
     private fun showNmea(event: NmeaEvent) {
@@ -599,15 +627,25 @@ class MainActivity : Activity() {
         try {
             val adapter = bluetoothAdapter() ?: return
             val devices = adapter.bondedDevices.sortedBy { it.name ?: it.address }
-            if (devices.isEmpty()) {
-                message("No paired devices. Pair your GPS or ELM327 adapter in Android Bluetooth settings first.")
+            if (devices.isEmpty() && !forGps) {
+                message("No paired devices. Pair your ELM327 adapter in Android Bluetooth settings first.")
                 return
             }
-            val names = devices.map { "${it.name ?: "Unknown device"}\n${it.address}" }.toTypedArray()
+            val names = buildList {
+                if (forGps) add("Phone GPS (internal)")
+                devices.mapTo(this) { "${it.name ?: "Unknown device"}\n${it.address}" }
+            }.toTypedArray()
             AlertDialog.Builder(this)
-                .setTitle(if (forGps) "Select Bluetooth GPS (NMEA)" else "Select ELM327 adapter")
+                .setTitle(if (forGps) "Select GPS source" else "Select ELM327 adapter")
                 .setItems(names) { _, index ->
-                    if (forGps) connectGps(devices[index]) else connectObd(devices[index])
+                    if (forGps && index == 0) {
+                        withPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                            connectInternalGps()
+                        }
+                    } else {
+                        val device = devices[if (forGps) index - 1 else index]
+                        if (forGps) connectGps(device) else connectObd(device)
+                    }
                 }.setNegativeButton("Cancel", null).show()
         } catch (error: SecurityException) {
             message("Bluetooth permission is missing: ${error.message}")
@@ -635,7 +673,7 @@ class MainActivity : Activity() {
         val action = pendingPermissionAction
         pendingPermissionAction = null
         if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) action?.invoke()
-        else message("Nearby devices (Bluetooth) permission is required for GPS, OBD, and camera.")
+        else message("GPS, OBD, and camera need Nearby devices (Bluetooth) and Location permissions.")
     }
 
     // Helpers

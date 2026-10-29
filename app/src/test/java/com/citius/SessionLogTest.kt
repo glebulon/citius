@@ -31,7 +31,7 @@ class SessionLogTest {
         assertTrue(File(log.dir, "session.txt").readText().contains("start_elapsed_ns=5000000000\napp=test"))
         assertEquals(listOf("elapsed_ns,phone_utc_ms,sentence", "5250000000,1000250,\"\$GPRMC,1,A*00\""),
             lines("nmea.csv"))
-        assertEquals("6000000000,1001000,123519.10,42.5,-71.25,36.0", lines("gps.csv")[1])
+        assertEquals("6000000000,1001000,123519.10,42.5,-71.25,36.0,,,,", lines("gps.csv")[1])
         val field = rpm.fields.first()
         assertEquals(Csv.row(listOf(7_000_000_000L, 1_002_000L, "0C", field.label, 1726.0, field.unit, "42.0")),
             lines("obd.csv")[1])

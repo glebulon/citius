@@ -42,7 +42,7 @@ the files. GPS and OBD are written only while logging. Each folder is
 | `<session>.csv` | Unified chronological CSV combining GPS fixes, OBD-II channels, and camera start/stop events |
 | `session.txt` | wall-clock and monotonic anchor, app, phone, connected devices |
 | `nmea.csv` | every raw NMEA sentence received |
-| `gps.csv` | validated RMC fixes: GPS UTC, latitude, longitude, speed |
+| `gps.csv` | validated RMC fixes: GPS UTC, latitude, longitude, speed, plus derived lateral/longitudinal acceleration (m/s² and g) |
 | `obd.csv` | one row per decoded channel: PID, channel, value, unit, request latency |
 | `camera.csv` | phone timestamps before and after each start/stop SDK call, with outcome |
 | `events.csv` | connection and status messages from GPS, OBD, and camera |

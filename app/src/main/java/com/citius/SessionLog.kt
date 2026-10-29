@@ -43,7 +43,7 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
 
     private enum class Table(val file: String, val header: String) {
         NMEA("nmea.csv", "elapsed_ns,phone_utc_ms,sentence"),
-        GPS("gps.csv", "elapsed_ns,phone_utc_ms,gps_utc,latitude,longitude,speed_kmh"),
+        GPS("gps.csv", "elapsed_ns,phone_utc_ms,gps_utc,latitude,longitude,speed_kmh,$ACCEL_COLUMNS"),
         OBD("obd.csv", "elapsed_ns,phone_utc_ms,pid,channel,value,unit,latency_ms"),
         CAMERA("camera.csv",
             "action,before_elapsed_ns,before_utc_ms,after_elapsed_ns,after_utc_ms,call_ms,outcome,detail"),
@@ -58,6 +58,7 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
     private var latestAltitudeMeters: Double? = null
     private var latestSatellites: Int? = null
     private var latestHdop: Double? = null
+    private val accelTracker = GpsAccelTracker()
     private var finished = false
     private var lastFlushNs = 0L
 
@@ -91,8 +92,16 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
         val t = fix.receivedNanos
         val utc = utcMs(t)
         val iso = Instant.ofEpochMilli(utc).toString()
-        append(Table.GPS, Csv.row(listOf(t, utc, fix.utc, fix.latitude, fix.longitude, fix.speedKmh)))
         enqueue {
+            val accel = accelTracker.update(fix)
+            val accelFields = listOf(
+                fmt3(accel.lateralMps2), fmt3(accel.lateralMps2?.div(GpsAccelTracker.G_MPS2)),
+                fmt3(accel.longitudinalMps2), fmt3(accel.longitudinalMps2?.div(GpsAccelTracker.G_MPS2))
+            )
+            write(
+                Table.GPS,
+                Csv.row(listOf(t, utc, fix.utc, fix.latitude, fix.longitude, fix.speedKmh) + accelFields)
+            )
             val alt = fix.altitudeMeters ?: latestAltitudeMeters
             writeUnifiedCsv(
                 Csv.row(
@@ -102,7 +111,7 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
                         latestSatellites, latestHdop,
                         null, null, null, null, null,
                         null, null, null
-                    )
+                    ) + accelFields
                 )
             )
             fitWriter?.writeGps(fix, utc, alt)
@@ -126,7 +135,8 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
                     null, null, null, null, null,
                     null, null,
                     pid, it.field.label, it.value, it.field.unit, latency,
-                    null, null, null
+                    null, null, null,
+                    null, null, null, null
                 )
             )
         }
@@ -152,7 +162,8 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
                 null, null, null, null, null,
                 null, null,
                 null, null, null, null, null,
-                action, outcome, detail
+                action, outcome, detail,
+                null, null, null, null
             )
         )
         enqueue {
@@ -225,9 +236,14 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
 
     companion object {
         private val FOLDER_NAME = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US)
+        private const val ACCEL_COLUMNS =
+            "accel_lateral_mps2,accel_lateral_g,accel_longitudinal_mps2,accel_longitudinal_g"
         const val UNIFIED_CSV_HEADER =
             "elapsed_ns,phone_utc_ms,iso_utc,source,gps_utc,latitude,longitude,altitude_m,speed_kmh,heading_deg," +
-                "satellites,hdop,obd_pid,obd_channel,obd_value,obd_unit,obd_latency_ms,camera_action,camera_outcome,detail"
+                "satellites,hdop,obd_pid,obd_channel,obd_value,obd_unit,obd_latency_ms,camera_action,camera_outcome,detail," +
+                ACCEL_COLUMNS
+
+        private fun fmt3(value: Double?) = value?.let { String.format(Locale.US, "%.3f", it) }
 
         fun start(root: File, metadata: Map<String, String>, now: PhoneStamp = PhoneStamp.now()): SessionLog {
             val base = LocalDateTime.ofInstant(Instant.ofEpochMilli(now.epochMs), ZoneId.systemDefault())

@@ -11,16 +11,21 @@ import java.util.UUID
 
 private val SERIAL_PORT = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
 
+interface GpsClient {
+    fun connect()
+    fun disconnect()
+}
+
 class BluetoothGpsClient(
     private val device: BluetoothDevice,
     private val onStatus: (String) -> Unit,
     private val onSentence: (String, Long) -> Unit
-) {
+) : GpsClient {
     @Volatile private var active = false
     @Volatile private var socket: BluetoothSocket? = null
     private var worker: Thread? = null
 
-    fun connect() {
+    override fun connect() {
         if (active) return
         active = true
         worker = Thread({
@@ -60,7 +65,7 @@ class BluetoothGpsClient(
         }, "gps-nmea").also { it.start() }
     }
 
-    fun disconnect() {
+    override fun disconnect() {
         active = false
         runCatching { socket?.close() }
         worker?.interrupt()
