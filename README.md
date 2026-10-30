@@ -70,6 +70,46 @@ To copy the logs to a PC:
 & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" pull /sdcard/Android/data/com.citius/files/sessions .
 ```
 
+## Autocross sessions
+
+**AUTOCROSS** opens a course setup dialog separate from manual **START LOG**
+(the two modes are mutually exclusive). For each of the start and finish
+gates you set:
+
+- the gate center, either from the current GPS position (requires a fix
+  younger than 2 seconds) or by panning/zooming the map under a crosshair and
+  tapping **USE CENTER**;
+- the heading — the direction of travel in degrees clockwise from north
+  (optionally captured from a fresh moving GPS course);
+- the gate width in meters (default 10).
+
+The record buffer (default 3.048 m = 10 ft) sets two extra parallel gates: one
+before the start line and one after the finish line. **ARM SESSION** creates a
+flat session folder `autox-<yyyyMMdd-HHmmss>` immediately and stays armed
+until **END SESSION**:
+
+- crossing the pre-start gate opens a `run-NNN` log (`.fit`, `.csv`, and
+  `run-NNN-*` tables) and starts camera recording;
+- crossing the start line starts the timer; crossing the finish line stops
+  it. Both times are interpolated between GPS samples using the fix's own GPS
+  UTC clock, and the duration excludes the buffers;
+- crossing the post-finish gate stops recording and closes the run log; the
+  next approach starts the next run.
+
+`runs.csv` in the session folder summarizes every run (GPS start/finish
+times, duration, `completed`/`aborted` status). Ending the session mid-run
+still saves the run with `aborted` status — or `completed` if the finish line
+was already crossed. `course.txt` stores the course geometry, and the last
+course is remembered between app launches. Gate positions are fixed while
+armed. Export options offer the whole session (run files plus `runs.csv`),
+individual runs, per-run RaceRender CSV, and a run results list.
+
+Times are **GPS-derived estimates, not official timing**. BLE camera latency,
+GPS position error (typically meters at autocross speeds), and the 10 ft
+trigger buffer all add uncertainty, and no frame-exact video boundary is
+claimed. Fixes with stale (>2 s), duplicated, or backward GPS timestamps are
+never bridged into inferred crossings.
+
 ## Build
 
 Requires the Android SDK and the Android Studio JBR (system Java 26 is too new).
@@ -98,7 +138,8 @@ has it. On a fresh machine, set `insta360MavenUser` / `insta360MavenPassword` in
    must be on for the BLE scan.
 3. Connect GPS, CAMERA, and OBD in any order. Turn the ignition on before OBD
    discovery. The app retries until an ECU answers.
-4. Tap **START LOG** before the session and **STOP LOG** after it.
+4. Tap **START LOG** before the session and **STOP LOG** after it, or set up
+   and arm an autocross course with **AUTOCROSS** / **END SESSION**.
 
 ## Limits
 
@@ -121,6 +162,9 @@ app/src/main/java/com/citius/
   Elm327Client.kt        ELM327 session (init, PID discovery, reads) + polling loop
   ObdPids.kt             Service 01 PID table, response parsing, scheduler
   InstaCamera.kt         Insta360 SDK BLE control and timing hooks
+  AutocrossTiming.kt     gate-crossing run timer on GPS fixes (JVM-testable)
+  AutocrossSession.kt    flat autocross session folder (course.txt, runs.csv)
+  CameraReconciler.kt    single-flight camera desired-state reconciler
 app/src/main/assets/map.html
 docs/                    roadmap and hardware measurements
 ```

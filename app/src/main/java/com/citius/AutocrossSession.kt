@@ -1,0 +1,170 @@
+package com.citius
+
+import java.io.File
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+/** One recorded run's summary row in `runs.csv`. */
+data class RunRecord(
+    val index: Int,
+    /** Run file stem, e.g. `run-001`. */
+    val stem: String,
+    /** Monotonic elapsedRealtimeNanos at the pre-start crossing. */
+    val recordingStartNanos: Long,
+    /** Interpolated GPS UTC seconds-of-day at the start line, or null if never crossed. */
+    val timingStartUtcSec: Double?,
+    /** Interpolated GPS UTC seconds-of-day at the finish line, or null. */
+    val timingFinishUtcSec: Double?,
+    /** GPS-measured run time in seconds; null when timing never finished. */
+    val durationSeconds: Double?,
+    /** `completed` when timing reached the finish, `aborted` otherwise. */
+    val status: String
+) {
+    fun csvRow() = Csv.row(listOf(
+        index, stem, recordingStartNanos,
+        timingStartUtcSec?.let { fmt3(it) } ?: "",
+        timingFinishUtcSec?.let { fmt3(it) } ?: "",
+        durationSeconds?.let { fmt3(it) } ?: "",
+        status
+    ))
+
+    private fun fmt3(value: Double) = String.format(Locale.US, "%.3f", value)
+
+    companion object {
+        const val HEADER = "run,stem,recording_start_ns,timing_start_gps_utc_s,timing_finish_gps_utc_s,duration_s,status"
+    }
+}
+
+/**
+ * An autocross session: one FLAT folder under the sessions root holding the
+ * course metadata, a `runs.csv` summary, and per-run logs (`run-001.fit`,
+ * `run-001.csv`, `run-001-gps.csv`, ...). The folder is created when the
+ * session is armed, before any run, so a session with zero completed runs is
+ * still a real artifact. Free of Android types so it stays JVM-testable.
+ */
+class AutocrossSession private constructor(val dir: File) {
+    private var runs = 0
+
+    init {
+        runs = runRecords().mapNotNull {
+            RUN_STEM.find(it.stem)?.groupValues?.get(1)?.toIntOrNull() ?: it.index
+        }.maxOrNull() ?: 0
+    }
+
+    /**
+     * Allocates the next run stem (`run-001`, `run-002`, ...), skipping any
+     * stem whose files already exist so an orphaned, uncommitted run log is
+     * never overwritten.
+     */
+    fun nextRunStem(): String {
+        var index = runs + 1
+        while (true) {
+            val stem = "run-%03d".format(Locale.US, index)
+            val taken = dir.listFiles { f ->
+                f.name == "$stem.txt" || f.name.startsWith("$stem.") || f.name.startsWith("$stem-")
+            }
+            if (taken == null || taken.isEmpty()) return stem
+            index++
+        }
+    }
+
+    /** Records a finished run under its previously allocated [stem]. */
+    fun commitRun(stem: String, record: RunRecord) {
+        require(record.stem == stem) { "Run record stem ${record.stem} does not match $stem" }
+        runs = maxOf(runs, record.index)
+        val file = File(dir, RUNS_CSV)
+        if (!file.isFile) file.writeText(RunRecord.HEADER + "\n")
+        file.appendText(record.csvRow() + "\n")
+    }
+
+    /** Parsed `runs.csv` rows, blank numeric fields as null. */
+    fun runRecords(): List<RunRecord> {
+        val file = File(dir, RUNS_CSV)
+        if (!file.isFile) return emptyList()
+        val rows = ArrayList<RunRecord>()
+        var header = true
+        file.bufferedReader().use { reader ->
+        Csv.forEachRecord(reader) { r ->
+            if (header) {
+                header = false
+                return@forEachRecord
+            }
+            if (r.size < 7) return@forEachRecord
+            rows += RunRecord(
+                r[0].toIntOrNull() ?: return@forEachRecord,
+                r[1],
+                r[2].toLongOrNull() ?: 0L,
+                r[3].toDoubleOrNull(),
+                r[4].toDoubleOrNull(),
+                r[5].toDoubleOrNull(),
+                r[6]
+            )
+        }
+        }
+        return rows
+    }
+
+    companion object {
+        private val FOLDER_NAME = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US)
+        private val RUN_STEM = Regex("""run-(\d{3,})""")
+        const val RUNS_CSV = "runs.csv"
+        const val COURSE_FILE = "course.txt"
+        const val FOLDER_PREFIX = "autox-"
+
+        /** Creates a new flat session folder under [root]; never collides with an existing name. */
+        fun create(root: File, metadata: Map<String, String>, course: Course, now: PhoneStamp = PhoneStamp.now()): AutocrossSession {
+            val base = FOLDER_PREFIX + LocalDateTime.ofInstant(Instant.ofEpochMilli(now.epochMs), ZoneId.systemDefault())
+                .format(FOLDER_NAME)
+            var dir = File(root, base)
+            var suffix = 2
+            while (dir.exists()) dir = File(root, "$base-${suffix++}")
+            check(dir.mkdirs()) { "Cannot create $dir" }
+            File(dir, RUNS_CSV).writeText(RunRecord.HEADER + "\n")
+            File(dir, COURSE_FILE).writeText(buildString {
+                append("format=autocross-session\n")
+                append("start_lat=${course.start.center.latitude}\n")
+                append("start_lon=${course.start.center.longitude}\n")
+                append("start_heading_deg=${course.start.headingDeg}\n")
+                append("start_width_m=${course.start.widthMeters}\n")
+                append("finish_lat=${course.finish.center.latitude}\n")
+                append("finish_lon=${course.finish.center.longitude}\n")
+                append("finish_heading_deg=${course.finish.headingDeg}\n")
+                append("finish_width_m=${course.finish.widthMeters}\n")
+                append("buffer_m=${course.bufferMeters}\n")
+                append("start_utc=${Instant.ofEpochMilli(now.epochMs)}\n")
+                append("start_epoch_ms=${now.epochMs}\n")
+                append("start_elapsed_ns=${now.elapsedNs}\n")
+                metadata.forEach { (key, value) -> append("$key=${value.replace('\n', ' ')}\n") }
+            })
+            return AutocrossSession(dir)
+        }
+
+        fun load(dir: File) = AutocrossSession(dir)
+
+        /** Reads a saved [Course] from a session's `course.txt`, or null. */
+        fun loadCourse(dir: File): Course? {
+            val file = File(dir, COURSE_FILE)
+            if (!file.isFile) return null
+            val values = file.readLines()
+                .mapNotNull { line ->
+                    val eq = line.indexOf('=')
+                    if (eq <= 0) null else line.substring(0, eq) to line.substring(eq + 1)
+                }.toMap()
+            fun d(key: String) = values[key]?.toDoubleOrNull()
+            return try {
+                Course(
+                    TimingLine(GeoPoint(d("start_lat")!!, d("start_lon")!!),
+                        d("start_heading_deg")!!, d("start_width_m")!!),
+                    TimingLine(GeoPoint(d("finish_lat")!!, d("finish_lon")!!),
+                        d("finish_heading_deg")!!, d("finish_width_m")!!),
+                    d("buffer_m") ?: 3.048
+                )
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+}

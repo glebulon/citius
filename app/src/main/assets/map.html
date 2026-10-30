@@ -44,6 +44,8 @@
     let position = null;
     let zoom = 15;
     let follow = true;
+    let placing = false;
+    let course = null;
     let dragging = false;
     let lastPinch = 0;
     let framePending = false;
@@ -122,6 +124,49 @@
         context.lineWidth = 2;
         context.stroke();
       }
+      if (course) {
+        const gates = [
+          { line: course.start, offset: -course.buffer, color: "#8a9a94", dash: [4, 4] },
+          { line: course.start, offset: 0, color: "#1d9e57", dash: [] },
+          { line: course.finish, offset: 0, color: "#e35c32", dash: [] },
+          { line: course.finish, offset: course.buffer, color: "#8a9a94", dash: [4, 4] }
+        ];
+        for (const g of gates) {
+          const mpp = 111320 * Math.cos(g.line.lat * Math.PI / 180);
+          const rad = g.line.heading * Math.PI / 180;
+          const hx = Math.sin(rad), hy = Math.cos(rad);
+          const nx = hy, ny = -hx;
+          const cx = g.line.lon + hx * g.offset / mpp;
+          const cy = g.line.lat + hy * g.offset / 111320;
+          const a = project(cy - ny * g.line.width / 2 / 111320,
+                            cx - nx * g.line.width / 2 / mpp);
+          const b = project(cy + ny * g.line.width / 2 / 111320,
+                            cx + nx * g.line.width / 2 / mpp);
+          context.beginPath();
+          context.moveTo(a.x - left, a.y - top);
+          context.lineTo(b.x - left, b.y - top);
+          context.strokeStyle = g.color;
+          context.lineWidth = 4;
+          context.setLineDash(g.dash);
+          context.stroke();
+          context.setLineDash([]);
+          // Direction-of-travel arrow at the gate center.
+          const p0 = project(cy, cx);
+          const p1 = project(cy + hy * 15 / 111320, cx + hx * 15 / mpp);
+          const ax = p1.x - p0.x, ay = p1.y - p0.y;
+          const len = Math.hypot(ax, ay) || 1;
+          const ux = ax / len, uy = ay / len;
+          context.beginPath();
+          context.moveTo(p0.x - left, p0.y - top);
+          context.lineTo(p1.x - left, p1.y - top);
+          context.moveTo(p1.x - left - ux * 8 - uy * 5, p1.y - top - uy * 8 + ux * 5);
+          context.lineTo(p1.x - left, p1.y - top);
+          context.lineTo(p1.x - left - ux * 8 + uy * 5, p1.y - top - uy * 8 - ux * 5);
+          context.strokeStyle = g.color;
+          context.lineWidth = 2.5;
+          context.stroke();
+        }
+      }
       if (position) {
         const pixel = project(position.lat, position.lon);
         const x = pixel.x - left, y = pixel.y - top;
@@ -131,6 +176,16 @@
         context.fill();
         context.lineWidth = 3;
         context.strokeStyle = "white";
+        context.stroke();
+      }
+      if (placing) {
+        const cx = canvas.clientWidth / 2, cy = canvas.clientHeight / 2;
+        context.beginPath();
+        context.moveTo(cx - 16, cy); context.lineTo(cx + 16, cy);
+        context.moveTo(cx, cy - 16); context.lineTo(cx, cy + 16);
+        context.arc(cx, cy, 8, 0, Math.PI * 2);
+        context.strokeStyle = "#163734";
+        context.lineWidth = 2;
         context.stroke();
       }
     }
@@ -145,6 +200,26 @@
       document.getElementById("badge").textContent = follow ? "LIVE - FOLLOWING" : "LIVE - EXPLORE";
       scheduleDraw();
     };
+
+    window.mapCenter = function() { return center.lat + "," + center.lon; };
+
+    window.setPlacement = function(on) {
+      placing = !!on;
+      if (placing) setFollow(false);
+      scheduleDraw();
+    };
+
+    window.setCourse = function(sLat, sLon, sHead, sW, fLat, fLon, fHead, fW, buffer) {
+      if (![sLat, sLon, sHead, sW, fLat, fLon, fHead, fW, buffer].every(Number.isFinite)) return;
+      course = {
+        start: { lat: sLat, lon: sLon, heading: sHead, width: sW },
+        finish: { lat: fLat, lon: fLon, heading: fHead, width: fW },
+        buffer: buffer
+      };
+      scheduleDraw();
+    };
+
+    window.clearCourse = function() { course = null; scheduleDraw(); };
 
     function setFollow(enabled) {
       follow = enabled;

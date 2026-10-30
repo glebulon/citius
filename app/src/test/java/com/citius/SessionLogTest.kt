@@ -53,6 +53,31 @@ class SessionLogTest {
     }
 
     @Test
+    fun namedRunUsesPrefixedTablesInsideExistingDir() {
+        val sessionDir = File(tmp.root, "autox-20260101-120000").apply { mkdirs() }
+        val log = SessionLog.startRun(sessionDir, "run-001",
+            mapOf("run" to "run-001"), PhoneStamp(1_000_000L, 5_000_000_000L))
+        log.nmea(5_250_000_000L, "\$GPRMC,1,A*00")
+        log.fix(GpsFix(42.5, -71.25, 36.0, "123519.10", 6_000_000_000L))
+        log.event("autocross", "timing start (GPS)", 6_100_000_000L)
+        log.close()
+
+        assertEquals("run-001.fit", log.fitFile.name)
+        assertEquals("run-001.csv", log.csvFile.name)
+        assertTrue(log.fitFile.isFile)
+        assertTrue(log.csvFile.isFile)
+        assertTrue(File(sessionDir, "run-001.txt").readText().contains("run=run-001"))
+        assertEquals(
+            listOf("elapsed_ns,phone_utc_ms,sentence", "5250000000,1000250,\"\$GPRMC,1,A*00\""),
+            File(sessionDir, "run-001-nmea.csv").readLines())
+        assertEquals("6000000000,1001000,123519.10,42.5,-71.25,36.0,,,,",
+            File(sessionDir, "run-001-gps.csv").readLines()[1])
+        // Legacy unprefixed names stay untouched inside the shared folder.
+        assertTrue(!File(sessionDir, "nmea.csv").exists())
+        assertTrue(!File(sessionDir, "session.txt").exists())
+    }
+
+    @Test
     fun sessionFoldersDoNotCollide() {
         val stamp = PhoneStamp(1_000_000L, 0L)
         val first = SessionLog.start(tmp.root, emptyMap(), stamp)

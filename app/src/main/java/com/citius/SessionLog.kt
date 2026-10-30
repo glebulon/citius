@@ -74,9 +74,14 @@ object Csv {
  * `session.txt`, so it never jumps if the phone adjusts its clock mid-session.
  * Writes are queued to a background thread and flushed about once per second.
  */
-class SessionLog private constructor(val dir: File, private val start: PhoneStamp) : Closeable {
-    val fitFile: File = File(dir, "${dir.name}.fit")
-    val csvFile: File = File(dir, "${dir.name}.csv")
+class SessionLog private constructor(
+    val dir: File,
+    private val start: PhoneStamp,
+    private val stem: String,
+    private val tablePrefix: String
+) : Closeable {
+    val fitFile: File = File(dir, "$stem.fit")
+    val csvFile: File = File(dir, "$stem.csv")
 
     private enum class Table(val file: String, val header: String) {
         NMEA("nmea.csv", "elapsed_ns,phone_utc_ms,sentence"),
@@ -233,7 +238,7 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
 
     private fun write(table: Table, lines: String) {
         val out = writers.getOrPut(table) {
-            File(dir, table.file).bufferedWriter().apply { write(table.header); write("\n") }
+            File(dir, tablePrefix + table.file).bufferedWriter().apply { write(table.header); write("\n") }
         }
         out.write(lines)
         out.write("\n")
@@ -289,13 +294,29 @@ class SessionLog private constructor(val dir: File, private val start: PhoneStam
             var suffix = 2
             while (dir.exists()) dir = File(root, "$base-${suffix++}")
             check(dir.mkdirs()) { "Cannot create $dir" }
-            File(dir, "session.txt").writeText(buildString {
-                append("start_utc=${Instant.ofEpochMilli(now.epochMs)}\n")
-                append("start_epoch_ms=${now.epochMs}\n")
-                append("start_elapsed_ns=${now.elapsedNs}\n")
-                metadata.forEach { (key, value) -> append("$key=${value.replace('\n', ' ')}\n") }
-            })
-            return SessionLog(dir, now)
+            File(dir, "session.txt").writeText(metadataText(metadata, now))
+            return SessionLog(dir, now, dir.name, "")
+        }
+
+        /**
+         * Opens a log inside an existing session [dir] using [stem] as the base
+         * file name (`<stem>.fit`, `<stem>.csv`, `<stem>-nmea.csv`, ...), used
+         * for the runs of an autocross session. Metadata goes to `<stem>.txt`.
+         */
+        fun startRun(dir: File, stem: String, metadata: Map<String, String>, now: PhoneStamp = PhoneStamp.now()): SessionLog {
+            check(dir.isDirectory) { "Session folder does not exist: $dir" }
+            require(stem.matches(Regex("""[A-Za-z0-9._-]+"""))) { "Bad run stem: $stem" }
+            check(!File(dir, "$stem.fit").exists() && !File(dir, "$stem.csv").exists() &&
+                !File(dir, "$stem.txt").exists()) { "Run $stem already exists in $dir" }
+            File(dir, "$stem.txt").writeText(metadataText(metadata, now))
+            return SessionLog(dir, now, stem, "$stem-")
+        }
+
+        private fun metadataText(metadata: Map<String, String>, now: PhoneStamp) = buildString {
+            append("start_utc=${Instant.ofEpochMilli(now.epochMs)}\n")
+            append("start_epoch_ms=${now.epochMs}\n")
+            append("start_elapsed_ns=${now.elapsedNs}\n")
+            metadata.forEach { (key, value) -> append("$key=${value.replace('\n', ' ')}\n") }
         }
     }
 }

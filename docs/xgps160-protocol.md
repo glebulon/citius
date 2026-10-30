@@ -18,12 +18,17 @@ Source: `SkyPro+GPS+Status+Tool_3.8.7_APKPure.xapk` → `com.namsung.xgps160.apk
 ## Post-connect handshake (the important part)
 
 The XGPS160 does **not** stream NMEA until the host writes to the socket.
-SkyPro sends one binary command 1.5 s after every connect:
+SkyPro sends one binary command 1.5 s after every connect
+(`BluetoothGpsProviderService.connected` → `postDelayed(1500)` →
+`sendCommandToDevice(27)`):
 
     88 EE 01 1B 92        (cmd 27 = firmware version query)
 
-Citius now does the same immediately after `socket.connect()`
-(`BluetoothGpsClient`, `XgpsProtocol.command(CMD_FIRMWARE_VERSION)`).
+A frame written in the first ~1.5 s can be dropped while the device's SPP
+side is still coming up, so Citius sends the same query immediately (works
+on a warm link) and then re-sends every ~2 s until bytes actually arrive
+(`BluetoothGpsClient`). Citius also retries `connect()` every 5 s like
+SkyPro does — the first attempt after a cold start often fails.
 
 ## Binary command framing (both directions)
 

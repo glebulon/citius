@@ -1,0 +1,82 @@
+package com.citius
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CameraReconcilerTest {
+    private val issued = ArrayList<String>()
+    private val settles = ArrayList<() -> Unit>()
+    private var busy = false
+    private var recording = false
+    private val reconciler = CameraReconciler(
+        issueStart = { settled -> issued += "start"; settles += settled },
+        issueStop = { settled -> issued += "stop"; settles += settled }
+    )
+
+    private fun camera(busy: Boolean, recording: Boolean) {
+        this.busy = busy
+        this.recording = recording
+        reconciler.onCameraState(busy, recording)
+    }
+
+    private fun settleLast() = settles.removeAt(settles.lastIndex)()
+
+    @Test
+    fun stopDuringPendingStartIsQueuedNotLost() {
+        reconciler.want(true)
+        assertEquals(listOf("start"), issued)
+        // While the start is still in flight, change our mind.
+        reconciler.want(false)
+        assertEquals(listOf("start"), issued) // never overlaps
+        camera(busy = true, recording = false)
+        camera(busy = false, recording = true) // start took effect
+        settleLast() // start attempt finished
+        assertEquals(listOf("start", "stop"), issued) // queued stop now issues
+    }
+
+    @Test
+    fun busyCameraQueuesDesiredState() {
+        camera(busy = true, recording = false)
+        reconciler.want(true)
+        assertTrue(issued.isEmpty())
+        assertTrue(reconciler.waitingForCamera)
+        camera(busy = false, recording = false)
+        assertEquals(listOf("start"), issued)
+        assertFalse(reconciler.waitingForCamera)
+    }
+
+    @Test
+    fun failedStartIsNotRetriedOrRearmed() {
+        reconciler.want(true)
+        assertEquals(listOf("start"), issued)
+        camera(busy = false, recording = false) // start failed: still idle
+        settleLast()
+        assertTrue(reconciler.failed)
+        assertEquals(listOf("start"), issued) // no automatic retry
+        // A new explicit request retries once.
+        reconciler.want(false)
+        reconciler.want(true)
+        assertEquals(listOf("start", "start"), issued)
+    }
+
+    @Test
+    fun endWhileStartPendingDoesNotRearm() {
+        reconciler.want(true)
+        reconciler.want(null) // session ended mid-pending-start
+        camera(busy = false, recording = true) // the start did take effect
+        settleLast()
+        assertTrue(issued.size == 1) // no stop issued once the desire was released
+        assertFalse(reconciler.inFlight)
+    }
+
+    @Test
+    fun satisfiedOnlyWhenCameraMatches() {
+        reconciler.want(true)
+        assertFalse(reconciler.satisfied)
+        camera(busy = false, recording = true)
+        settleLast()
+        assertTrue(reconciler.satisfied)
+    }
+}

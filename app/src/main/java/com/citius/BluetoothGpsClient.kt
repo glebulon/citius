@@ -1,5 +1,6 @@
 package com.citius
 
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.os.SystemClock
@@ -30,18 +31,45 @@ class BluetoothGpsClient(
         active = true
         worker = Thread({
             try {
-                onStatus("Connecting to ${device.name ?: "GPS"}...")
-                val connection = device.createInsecureRfcommSocketToServiceRecord(SERIAL_PORT)
-                socket = connection
-                connection.connect()
+                // SkyPro retries connect() every 5 s; the XGPS160 often drops the
+                // first attempt while its SPP side is still coming up.
+                var connection: BluetoothSocket? = null
+                while (active && connection == null) {
+                    try {
+                        onStatus("Connecting to ${device.name ?: "GPS"}...")
+                        BluetoothAdapter.getDefaultAdapter()?.cancelDiscovery()
+                        val candidate = device.createInsecureRfcommSocketToServiceRecord(SERIAL_PORT)
+                        socket = candidate
+                        candidate.connect()
+                        connection = candidate
+                    } catch (error: IOException) {
+                        runCatching { socket?.close() }
+                        socket = null
+                        if (active) {
+                            onStatus("Connect failed (${error.message ?: "io error"}); retrying...")
+                            Thread.sleep(5000)
+                        }
+                    }
+                }
+                if (connection == null) return@Thread
+                // XGPS160 stays silent on SPP until the host sends a command, and a
+                // frame sent before its link is ready is dropped. SkyPro waits 1.5 s
+                // before its first firmware query; we re-send until bytes arrive.
+                val input = BufferedInputStream(connection.inputStream, 1024)
+                val kick = XgpsProtocol.command(XgpsProtocol.CMD_FIRMWARE_VERSION)
+                var kicks = 0
+                while (active && input.available() == 0 && kicks < 10) {
+                    connection.outputStream.write(kick)
+                    connection.outputStream.flush()
+                    kicks++
+                    val deadline = SystemClock.uptimeMillis() + 2000
+                    while (active && input.available() == 0 && SystemClock.uptimeMillis() < deadline) {
+                        Thread.sleep(50)
+                    }
+                }
                 if (!active) return@Thread
-                // XGPS160 stays silent on SPP until the host sends a command;
-                // SkyPro sends a firmware-version query ~1.5 s after connect.
-                connection.outputStream.write(XgpsProtocol.command(XgpsProtocol.CMD_FIRMWARE_VERSION))
-                connection.outputStream.flush()
                 onStatus("GPS connected; waiting for valid NMEA RMC fixes")
                 val line = ByteArrayOutputStream(128)
-                val input = BufferedInputStream(connection.inputStream, 1024)
                 while (active) {
                     val byte = input.read()
                     if (byte < 0) throw IOException("GPS connection closed")

@@ -136,14 +136,20 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         }
     }
 
-    /** [onStarted] runs on the main thread right after `startCapture` finishes. */
-    fun startRecording(onStarted: () -> Unit = {}) {
+    /**
+     * [onStarted] runs on the main thread right after `startCapture` finishes.
+     * [afterAttempt] runs once the whole start attempt (including the read-back)
+     * finishes and the camera is no longer busy — used for desired-state
+     * reconciliation so a queued stop is never issued concurrently.
+     */
+    fun startRecording(onStarted: () -> Unit = {}, afterAttempt: () -> Unit = {}) {
         val device = connectedCamera()
         if (state.recording) {
             onStarted()
+            afterAttempt()
             return
         }
-        task("Starting video recording") {
+        task("Starting video recording", afterAttempt) {
             val capture = device.capture
             if (capture.functionMode.getValue().getOrNull() != FunctionMode.VIDEO_NORMAL) {
                 capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()

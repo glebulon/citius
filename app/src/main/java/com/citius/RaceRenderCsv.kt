@@ -16,25 +16,31 @@ import java.util.Locale
 object RaceRenderCsv {
     private const val MPH_PER_KMH = 1 / 1.609344
 
-    fun fileFor(sessionDir: File) = File(sessionDir, "${sessionDir.name}-racerender.csv")
+    fun fileFor(sessionDir: File, basename: String = sessionDir.name) =
+        File(sessionDir, "$basename-racerender.csv")
 
-    fun export(sessionDir: File): File {
-        val source = File(sessionDir, "${sessionDir.name}.csv")
-        val target = fileFor(sessionDir)
+    /** [basename] selects the unified CSV stem; defaults to the session folder name. */
+    fun export(sessionDir: File, basename: String = sessionDir.name): File {
+        val source = File(sessionDir, "$basename.csv")
+        val target = fileFor(sessionDir, basename)
         val tmp = File(sessionDir, "${target.name}.tmp")
         source.bufferedReader().use { input ->
-            tmp.bufferedWriter().use { output -> convert(input, startElapsedNs(sessionDir), output) }
+            tmp.bufferedWriter().use { output -> convert(input, startElapsedNs(sessionDir, basename), output) }
         }
         if (target.exists()) target.delete()
         check(tmp.renameTo(target)) { "Cannot write ${target.name}" }
         return target
     }
 
-    private fun startElapsedNs(sessionDir: File): Long? =
-        File(sessionDir, "session.txt").takeIf { it.isFile }?.useLines { lines ->
+    private fun startElapsedNs(sessionDir: File, basename: String): Long? {
+        val meta = File(sessionDir, "session.txt").takeIf { it.isFile }
+            ?: File(sessionDir, "$basename.txt").takeIf { it.isFile }
+            ?: return null
+        return meta.useLines { lines ->
             lines.firstOrNull { it.startsWith("start_elapsed_ns=") }
                 ?.substringAfter('=')?.trim()?.toLongOrNull()
         }
+    }
 
     private class GpsState(
         val latitude: String, val longitude: String, val altitude: String,
