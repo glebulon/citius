@@ -50,6 +50,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".SectorAnalysisActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false" />
+
         <provider
             android:name=".LogFileProvider"
             android:authorities="${applicationId}.fileprovider"

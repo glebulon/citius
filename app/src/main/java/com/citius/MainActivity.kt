@@ -166,6 +166,15 @@ class MainActivity : Activity() {
             setOnClickListener { sessionsClicked() }
         }
         statusRow.addView(sessionsButton, LinearLayout.LayoutParams(dp(108), dp(30)))
+        val analyzeButton = actionButton("ANALYZE").apply {
+            background = rounded(panel)
+            setOnClickListener {
+                startActivity(SectorAnalysisActivity.intent(this@MainActivity))
+            }
+        }
+        statusRow.addView(analyzeButton, LinearLayout.LayoutParams(dp(84), dp(30)).apply {
+            leftMargin = dp(6)
+        })
 
         val autoRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -481,6 +490,9 @@ class MainActivity : Activity() {
             if (info.runs != null) {
                 actions += "View run results" to { showRunResults(dir) }
             }
+            actions += "Analyze sectors" to {
+                startActivity(SectorAnalysisActivity.intent(this, dir.name))
+            }
             info.runFiles.filter { it.name.endsWith(".csv") }.forEach { runCsv ->
                 val stem = runCsv.name.removeSuffix(".csv")
                 val runFit = File(dir, "$stem.fit")
@@ -543,6 +555,9 @@ class MainActivity : Activity() {
             .setTitle("Runs in ${dir.name} (GPS timing, not official)")
             .setMessage(text)
             .setPositiveButton("OK", null)
+            .setNeutralButton("SECTORS") { _, _ ->
+                startActivity(SectorAnalysisActivity.intent(this, dir.name))
+            }
             .show()
     }
 
