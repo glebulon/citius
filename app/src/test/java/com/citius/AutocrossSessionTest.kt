@@ -109,21 +109,6 @@ class AutocrossSessionTest {
     }
 
     @Test
-    fun raceRenderExportUsesRunStemAnchor() {
-        val session = create()
-        val log = SessionLog.startRun(session.dir, session.nextRunStem(), emptyMap(),
-            PhoneStamp(1_000_000L, 5_000_000_000L))
-        log.fix(GpsFix(42.0, -71.0, 36.0, "123519.10", 5_100_000_000L))
-        log.close()
-
-        val out = RaceRenderCsv.export(session.dir, "run-001")
-        val text = out.readText()
-        assertTrue(text.contains("# RaceRender Data"))
-        // Time is anchored to run-001.txt's start_elapsed_ns: fix at +0.1 s.
-        assertTrue(text.lines().any { it.startsWith("0.100,1,42.0,-71.0,") })
-    }
-
-    @Test
     fun shareableIncludesRunFilesAndRunsCsv() {
         val session = create()
         val log = SessionLog.startRun(session.dir, session.nextRunStem(), mapOf("run" to "run-001"),

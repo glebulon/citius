@@ -480,14 +480,14 @@ class MainActivity : Activity() {
     }
 
     private fun showExportOptions(dir: File, allSessions: List<File>) {
-        val fit = File(dir, "${dir.name}.fit")
         val csv = File(dir, "${dir.name}.csv")
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         val info = SessionStore.info(dir)
         if (info.isAutocross) {
-            if (info.shareable.isNotEmpty()) {
-                actions += "Share session (${info.shareable.size} files incl. runs.csv)" to {
-                    shareFiles(info.shareable, emailOnly = false)
+            val runCsvs = info.shareable.filter { it.name.endsWith(".csv") }
+            if (runCsvs.isNotEmpty()) {
+                actions += "Share session (${runCsvs.size} .CSV files)" to {
+                    shareFiles(runCsvs, emailOnly = false)
                 }
             }
             if (info.runs != null) {
@@ -497,34 +497,17 @@ class MainActivity : Activity() {
                 startActivity(SectorAnalysisActivity.intent(this, dir.name))
             }
             info.runFiles.filter { it.name.endsWith(".csv") }.forEach { runCsv ->
-                val stem = runCsv.name.removeSuffix(".csv")
-                val runFit = File(dir, "$stem.fit")
-                if (runFit.isFile) {
-                    actions += "Share $stem (.FIT + .CSV)" to {
-                        shareFiles(listOf(runFit, runCsv), emailOnly = false)
-                    }
+                actions += "Share ${runCsv.name.removeSuffix(".csv")} (.CSV)" to {
+                    shareFiles(listOf(runCsv), emailOnly = false)
                 }
-                actions += "Export RaceRender $stem" to { exportRaceRender(dir, stem) }
-            }
-        }
-        if (fit.isFile && csv.isFile) {
-            actions += "Share / Export Both (.FIT + .CSV)" to {
-                shareFiles(listOf(fit, csv), emailOnly = false)
-            }
-            actions += "Email Both (.FIT + .CSV)" to {
-                shareFiles(listOf(fit, csv), emailOnly = true)
-            }
-        }
-        if (fit.isFile) {
-            actions += "Export Garmin VIRB .FIT (${fit.length() / 1024} KB)" to {
-                shareFiles(listOf(fit), emailOnly = false)
             }
         }
         if (csv.isFile) {
-            actions += "Export .CSV (${csv.length() / 1024} KB)" to {
+            // The unified CSV is the single export: it carries every channel
+            // plus the clock references the PC overlay needs to sync video.
+            actions += "Share session (.CSV)" to {
                 shareFiles(listOf(csv), emailOnly = false)
             }
-            actions += "Export RaceRender .CSV" to { exportRaceRender(dir) }
         }
         actions += "Delete this session" to {
             confirmDelete(listOf(dir), onCancel = { showExportOptions(dir, allSessions) })
@@ -562,18 +545,6 @@ class MainActivity : Activity() {
                 startActivity(SectorAnalysisActivity.intent(this, dir.name))
             }
             .show()
-    }
-
-    private fun exportRaceRender(dir: File, basename: String = dir.name) {
-        thread(name = "racerender-export") {
-            val result = runCatching { RaceRenderCsv.export(dir, basename) }
-            runOnUiThread {
-                result.fold(
-                    { shareFiles(listOf(it), emailOnly = false) },
-                    { message("RaceRender export failed: ${it.message ?: it.javaClass.simpleName}") }
-                )
-            }
-        }
     }
 
     private fun shareFiles(files: List<File>, emailOnly: Boolean) {

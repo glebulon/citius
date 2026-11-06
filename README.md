@@ -48,15 +48,11 @@ the files. GPS and OBD are written only while logging. Each folder is
 | `clock.csv` | clock reference points: camera media-clock probes and GNSS UTC↔phone-clock pairs |
 | `events.csv` | connection and status messages from GPS, OBD, and camera |
 
-Tap **EXPORT / EMAIL** in the app header after stopping a session to share or
-email both `<session>.fit` and `<session>.csv` (or either file individually)
-via Android's share sheet or email client. **Export RaceRender .CSV** builds
-`<session>-racerender.csv` from the unified CSV in
-[RaceRender's data format](https://racerender.com/Developer/DataFormat.html):
-`Time` in seconds since log start, `GPS_Update`, position, altitude, speed (MPH),
-heading, `X`/`Y` g (longitudinal/lateral, derived from GPS), `OBD_Update`, and one
-`*OBD` column per OBD channel. Camera start/stop times are listed as `#` comment
-lines to help sync video.
+Tap **EXPORT / EMAIL** in the app header after stopping a session to share the
+unified `<session>.csv` via Android's share sheet — one file, no format
+choice: the CSV carries every channel plus the clock references the PC needs.
+Downstream formats (RaceRender CSV, GPX, synced CSV) are produced on the PC by
+the citius overlay tool, which also needs the video file to compute sync.
 
 Every row has `elapsed_ns`, the phone's monotonic `elapsedRealtimeNanos`
 clock, which all files share. `phone_utc_ms` is derived from the single anchor
@@ -118,7 +114,7 @@ still saves the run with `aborted` status — or `completed` if the finish line
 was already crossed. `course.txt` stores the course geometry, and the last
 course is remembered between app launches. Gate positions are fixed while
 armed. Export options offer the whole session (run files plus `runs.csv`),
-individual runs, per-run RaceRender CSV, and a run results list.
+individual runs, and a run results list.
 
 Times are **GPS-derived estimates, not official timing**. BLE camera latency,
 GPS position error (typically meters at autocross speeds), and the 10 ft
