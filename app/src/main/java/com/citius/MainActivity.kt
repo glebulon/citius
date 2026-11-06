@@ -49,6 +49,7 @@ class MainActivity : Activity() {
     private var gpsClient: GpsClient? = null
     private var obdClient: Elm327Client? = null
     @Volatile private var session: SessionLog? = null
+    private var gnssClock: GnssClockReference? = null
     private var sessionStartNanos = 0L
     private var lastSavedSession: String? = null
     private var gpsName = ""
@@ -290,6 +291,8 @@ class MainActivity : Activity() {
         // captured against this log.
         val opened = openSessionLog() ?: return
         camera.timing = InstaCamera.TimingSink(opened::camera)
+        camera.clock = { before, after, mediaTime, phase -> opened.cameraClock(before, after, mediaTime, phase) }
+        startGnssClockFor(opened)
         if (camera.state.connected && !camera.state.recording) {
             arbiter().onCameraState(camera.state.busy, camera.state.recording)
             arbiter().want(true)
@@ -1076,9 +1079,11 @@ class MainActivity : Activity() {
             }
             runTimingSink = sink
             camera.timing = sink
+            camera.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
             arbiter().onCameraState(camera.state.busy, camera.state.recording)
             arbiter().want(true)
         }
+        startGnssClockFor(log)
         renderAuto()
     }
 
@@ -1153,7 +1158,12 @@ class MainActivity : Activity() {
         pendingRunClose = null
         val sink = runTimingSink
         runTimingSink = null
-        if (camera.timing === sink) camera.timing = null
+        if (camera.timing === sink) {
+            camera.timing = null
+            camera.clock = null
+        }
+        gnssClock?.stop()
+        gnssClock = null
         cameraArbiter?.want(null) // release control; must not stop a future manual recording
         closing.close()
         lastSavedSession = closing.dir.name
@@ -1423,6 +1433,35 @@ class MainActivity : Activity() {
                 }.setNegativeButton("Cancel", null).show()
         } catch (error: SecurityException) {
             message("Bluetooth permission is missing: ${error.message}")
+        }
+    }
+
+    /**
+     * Starts the GNSS clock reference for [log], asking for the location
+     * permission first if needed. Denial or a disabled provider is logged and
+     * the session continues without the reference.
+     */
+    private fun startGnssClockFor(log: SessionLog) {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED) {
+            attachGnssClock(log)
+            return
+        }
+        log.event("clock", "no GNSS clock reference yet: requesting location permission")
+        withPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            session?.let(::attachGnssClock)
+        }
+    }
+
+    private fun attachGnssClock(log: SessionLog) {
+        gnssClock?.stop()
+        val ref = GnssClockReference(getSystemService(LocationManager::class.java)) { ns, utc, unc ->
+            log.gnssClock(ns, utc, unc)
+        }
+        if (ref.start()) {
+            gnssClock = ref
+        } else {
+            log.event("clock", "no GNSS clock reference: location provider disabled")
         }
     }
 

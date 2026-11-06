@@ -27,6 +27,11 @@ class RaceRenderCsvTest {
                 "longitude" to -71.25, "altitude_m" to 30.0, "speed_kmh" to 160.9344, "heading_deg" to 90.0),
             unifiedRow("elapsed_ns" to 2_500_000_000L, "source" to "camera", "camera_action" to "startCapture",
                 "camera_outcome" to "error", "detail" to "line1\nline2"),
+            // Clock reference rows are ignored by the RaceRender export.
+            unifiedRow("elapsed_ns" to 2_600_000_000L, "source" to "gnss_clock",
+                "gnss_utc_ms" to 1_793_000_000_000L),
+            unifiedRow("elapsed_ns" to 2_700_000_000L, "source" to "camera_clock",
+                "camera_media_time" to 42_000_000L, "probe_rtt_ms" to "10.000", "detail" to "recording"),
             unifiedRow("elapsed_ns" to 3_000_000_000L, "source" to "obd", "obd_pid" to "0C",
                 "obd_channel" to "Engine speed", "obd_value" to 3000.0, "obd_unit" to "rpm"),
             unifiedRow("elapsed_ns" to 3_000_000_000L, "source" to "obd", "obd_pid" to "11",

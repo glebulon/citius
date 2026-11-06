@@ -53,6 +53,60 @@ class SessionLogTest {
     }
 
     @Test
+    fun clockRowsProduceExpectedColumns() {
+        val log = SessionLog.start(tmp.root, mapOf("app" to "test"), PhoneStamp(1_000_000L, 5_000_000_000L))
+        log.fix(GpsFix(42.5, -71.25, 36.0, "123519.10", 6_000_000_000L))
+        log.camera("startCapture", PhoneStamp(1_003_000L, 8_000_000_000L), PhoneStamp(1_003_002L, 8_002_500_000L), null)
+        log.cameraClock(PhoneStamp(1_004_000L, 9_000_000_000L), PhoneStamp(1_004_010L, 9_010_000_000L),
+            42_000_000L, "start")
+        log.gnssClock(9_500_000_000L, 1_793_000_000_000L, 25.5)
+        log.close()
+
+        val clockLines = File(log.dir, "clock.csv").readLines()
+        assertEquals("kind,before_elapsed_ns,after_elapsed_ns,value,rtt_ms,uncertainty_ms,detail", clockLines[0])
+        assertEquals("camera,9000000000,9010000000,42000000,10.000,,start", clockLines[1])
+        assertEquals("gnss,9500000000,,1793000000000,,25.500,", clockLines[2])
+
+        val unified = log.csvFile.readLines()
+        val headerColumns = unified[0].split(",").size
+        assertTrue(unified[0].endsWith(",camera_media_time,probe_rtt_ms,gnss_utc_ms,clock_uncertainty_ms"))
+        // Every row carries exactly as many fields as the header.
+        for (line in unified.drop(1)) {
+            assertEquals("row field count: $line", headerColumns,
+                CsvForTest.fieldCount(line))
+        }
+        assertTrue(unified[1].contains(",gps,123519.10,42.5,-71.25,,36.0,"))
+        assertTrue(unified[2].contains(",camera,,,,,,,,,,,,,,startCapture,ok,"))
+        val clockRow = unified[3]
+        assertTrue(clockRow.contains("9005000000"))
+        assertTrue(clockRow.contains(",camera_clock,"))
+        assertTrue(clockRow.endsWith(",,,,start,,,,,42000000,10.000,,"))
+        val gnssRow = unified[4]
+        assertTrue(gnssRow.contains(",gnss_clock,"))
+        assertTrue(gnssRow.endsWith(",,,,,,,,,,1793000000000,25.500"))
+    }
+
+    private object CsvForTest {
+        /** Counts fields of one RFC 4180 record on a single line. */
+        fun fieldCount(line: String): Int {
+            var count = 1
+            var inQuotes = false
+            var i = 0
+            while (i < line.length) {
+                val ch = line[i]
+                if (inQuotes) {
+                    if (ch == '"') {
+                        if (i + 1 < line.length && line[i + 1] == '"') i++ else inQuotes = false
+                    }
+                } else if (ch == '"') inQuotes = true
+                else if (ch == ',') count++
+                i++
+            }
+            return count
+        }
+    }
+
+    @Test
     fun namedRunUsesPrefixedTablesInsideExistingDir() {
         val sessionDir = File(tmp.root, "autox-20260101-120000").apply { mkdirs() }
         val log = SessionLog.startRun(sessionDir, "run-001",

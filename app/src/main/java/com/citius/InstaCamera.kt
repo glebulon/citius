@@ -38,6 +38,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     }
 
     var timing: TimingSink? = null
+    /**
+     * Receives each media-clock probe: phone stamps bracketing a
+     * `fetchMediaTime` call, the raw camera value, and the phase that
+     * scheduled it ("start" | "recording" | "stop").
+     */
+    var clock: ((before: PhoneStamp, after: PhoneStamp, mediaTime: Long, phase: String) -> Unit)? = null
     var state = CameraState()
         private set
 
@@ -47,6 +53,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private var camera: CameraDevice? = null
     private var sdkReady = false
     private var closed = false
+    private var lastClockProbeMs = 0L
+    private var mediaTimeErrorReported = false
 
     init {
         scope.launch {
@@ -63,8 +71,34 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 } else if (working != state.recording) {
                     update { copy(recording = working, status = if (working) "Recording" else "Idle") }
                 }
+                // While recording, probe the camera media clock every ~10 s so
+                // the overlay can map video frames onto the phone clock.
+                if (working == true && System.currentTimeMillis() - lastClockProbeMs >= 10_000) {
+                    lastClockProbeMs = System.currentTimeMillis()
+                    probeMediaTime(device, "recording")
+                }
             }
         }
+    }
+
+    /** One clock probe: phone stamps bracketing fetchMediaTime. Never throws. */
+    private suspend fun probeMediaTime(device: CameraDevice, phase: String) {
+        try {
+            val before = PhoneStamp.now()
+            val mediaTime = device.system.fetchMediaTime().getOrThrow()
+            val after = PhoneStamp.now()
+            clock?.invoke(before, after, mediaTime, phase)
+        } catch (error: Exception) {
+            if (!mediaTimeErrorReported) {
+                mediaTimeErrorReported = true
+                val stamp = PhoneStamp.now()
+                timing?.record("media_time", stamp, stamp, error)
+            }
+        }
+    }
+
+    private suspend fun probeMediaTimeBurst(device: CameraDevice, phase: String) {
+        repeat(5) { probeMediaTime(device, phase) }
     }
 
     fun scan(onFinished: (List<BleDeviceCore>) -> Unit) {
@@ -161,6 +195,10 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 main.post(onStarted)
             }
             val working = timed("start_isWorking") { capture.isWorking() }
+            if (working) {
+                lastClockProbeMs = System.currentTimeMillis()
+                probeMediaTimeBurst(device, "start")
+            }
             update {
                 copy(recording = working,
                     status = if (working) "Recording" else "Start sent; camera not reporting recording yet")
@@ -172,6 +210,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     fun stopRecording(after: () -> Unit = {}) {
         val device = connectedCamera()
         task("Stopping video recording", after) {
+            probeMediaTimeBurst(device, "stop")
             timed("stopCapture") { device.capture.stopCapture() }
             val working = timed("stop_isWorking") { device.capture.isWorking() }
             update {

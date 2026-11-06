@@ -89,6 +89,7 @@ class SessionLog private constructor(
         OBD("obd.csv", "elapsed_ns,phone_utc_ms,pid,channel,value,unit,latency_ms"),
         CAMERA("camera.csv",
             "action,before_elapsed_ns,before_utc_ms,after_elapsed_ns,after_utc_ms,call_ms,outcome,detail"),
+        CLOCK("clock.csv", "kind,before_elapsed_ns,after_elapsed_ns,value,rtt_ms,uncertainty_ms,detail"),
         EVENTS("events.csv", "elapsed_ns,phone_utc_ms,source,message")
     }
 
@@ -153,7 +154,7 @@ class SessionLog private constructor(
                         latestSatellites, latestHdop,
                         null, null, null, null, null,
                         null, null, null
-                    ) + accelFields
+                    ) + accelFields + listOf(null, null, null, null)
                 )
             )
             fitWriter?.writeGps(fix, utc, alt)
@@ -178,6 +179,7 @@ class SessionLog private constructor(
                     null, null,
                     pid, it.field.label, it.value, it.field.unit, latency,
                     null, null, null,
+                    null, null, null, null,
                     null, null, null, null
                 )
             )
@@ -205,12 +207,71 @@ class SessionLog private constructor(
                 null, null,
                 null, null, null, null, null,
                 action, outcome, detail,
+                null, null, null, null,
                 null, null, null, null
             )
         )
         enqueue {
             writeUnifiedCsv(unifiedRow)
             fitWriter?.writeCameraEvent(action, utc, failure == null)
+        }
+    }
+
+    /**
+     * A camera media-clock probe: the phone clock brackets a fetchMediaTime
+     * call so the overlay can map camera media time onto elapsed_ns.
+     * [mediaTime] is the raw value the SDK returned (its unit is detected by
+     * the overlay, not here). Not written to FIT.
+     */
+    fun cameraClock(before: PhoneStamp, after: PhoneStamp, mediaTime: Long, phase: String) {
+        val midNs = (before.elapsedNs + after.elapsedNs) / 2
+        val rttMs = String.format(Locale.US, "%.3f", (after.elapsedNs - before.elapsedNs) / 1e6)
+        append(Table.CLOCK, Csv.row(listOf(
+            "camera", before.elapsedNs, after.elapsedNs, mediaTime, rttMs, null, phase)))
+        val utc = utcMs(midNs)
+        val iso = Instant.ofEpochMilli(utc).toString()
+        enqueue {
+            writeUnifiedCsv(
+                Csv.row(
+                    listOf(
+                        midNs, utc, iso, "camera_clock", null,
+                        null, null, null, null, null,
+                        null, null,
+                        null, null, null, null, null,
+                        null, null, phase,
+                        null, null, null, null,
+                        mediaTime, rttMs, null, null
+                    )
+                )
+            )
+        }
+    }
+
+    /**
+     * A GNSS clock reference point: [gnssUtcMs] is the receiver's own UTC fix
+     * time (Location.time) stamped on the phone clock via
+     * elapsedRealtimeNanos — an exact link between GPS time and session time.
+     * Not written to FIT.
+     */
+    fun gnssClock(elapsedNs: Long, gnssUtcMs: Long, uncertaintyMs: Double?) {
+        append(Table.CLOCK, Csv.row(listOf(
+            "gnss", elapsedNs, null, gnssUtcMs, null, fmt3(uncertaintyMs), null)))
+        val utc = utcMs(elapsedNs)
+        val iso = Instant.ofEpochMilli(utc).toString()
+        enqueue {
+            writeUnifiedCsv(
+                Csv.row(
+                    listOf(
+                        elapsedNs, utc, iso, "gnss_clock", null,
+                        null, null, null, null, null,
+                        null, null,
+                        null, null, null, null, null,
+                        null, null, null,
+                        null, null, null, null,
+                        null, null, gnssUtcMs, fmt3(uncertaintyMs)
+                    )
+                )
+            )
         }
     }
 
@@ -283,7 +344,8 @@ class SessionLog private constructor(
         const val UNIFIED_CSV_HEADER =
             "elapsed_ns,phone_utc_ms,iso_utc,source,gps_utc,latitude,longitude,altitude_m,speed_kmh,heading_deg," +
                 "satellites,hdop,obd_pid,obd_channel,obd_value,obd_unit,obd_latency_ms,camera_action,camera_outcome,detail," +
-                ACCEL_COLUMNS
+                ACCEL_COLUMNS +
+                ",camera_media_time,probe_rtt_ms,gnss_utc_ms,clock_uncertainty_ms"
 
         private fun fmt3(value: Double?) = value?.let { String.format(Locale.US, "%.3f", it) }
 

@@ -45,6 +45,7 @@ the files. GPS and OBD are written only while logging. Each folder is
 | `gps.csv` | validated RMC fixes: GPS UTC, latitude, longitude, speed, plus derived lateral/longitudinal acceleration (m/s² and g) |
 | `obd.csv` | one row per decoded channel: PID, channel, value, unit, request latency |
 | `camera.csv` | phone timestamps before and after each start/stop SDK call, with outcome |
+| `clock.csv` | clock reference points: camera media-clock probes and GNSS UTC↔phone-clock pairs |
 | `events.csv` | connection and status messages from GPS, OBD, and camera |
 
 Tap **EXPORT / EMAIL** in the app header after stopping a session to share or
@@ -61,8 +62,23 @@ Every row has `elapsed_ns`, the phone's monotonic `elapsedRealtimeNanos`
 clock, which all files share. `phone_utc_ms` is derived from the single anchor
 in `session.txt`, so it does not jump if the phone changes its clock. Camera
 call timestamps show when the phone called the SDK. They are **not** when the
-first video frame was captured. Use a visible or audible sync marker to align
-video exactly (see `docs/measurements/`).
+first video frame was captured — instead the log carries two clock
+references so the overlay can align video exactly:
+
+- `camera_clock` rows (and `clock.csv` kind `camera`) record probes of the
+  camera's media clock via `fetchMediaTime`, bracketed by phone timestamps
+  with the round-trip time in `probe_rtt_ms`; five run right after recording
+  starts, one every ~10 s while recording, five right before stopping. The
+  video's first-frame timestamp is read from the MP4 trailer, so the overlay
+  maps it onto `elapsed_ns` — no manual offset needed.
+- `gnss_clock` rows (and `clock.csv` kind `gnss`) pair each phone-GPS fix's
+  `elapsedRealtimeNanos` with the receiver's own UTC (`gnss_utc_ms`) and its
+  reported `clock_uncertainty_ms`. That lets the overlay retime GPS samples
+  from Bluetooth arrival time (which lags and jitters) to true GNSS time.
+
+Both are written only to the unified CSV and `clock.csv`, never to the FIT
+file. The unified CSV ends with four extra columns for them:
+`camera_media_time,probe_rtt_ms,gnss_utc_ms,clock_uncertainty_ms`.
 
 To copy the logs to a PC:
 
