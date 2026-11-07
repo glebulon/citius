@@ -22,6 +22,16 @@ data class TelemetryLap(
 )
 
 object SectorTelemetry {
+    /** Reads from the same session folder used by the recorder. */
+    fun readSession(dir: File): List<TelemetryLap> {
+        val info = SessionStore.info(dir)
+        if (info.isAutocross) return readAutocross(dir)
+        val csv = requireNotNull(info.csv) { "This session has no recorded CSV telemetry yet." }
+        return listOf(csv.bufferedReader().use {
+            readNative(it, dir.name, "${dir.name} / recorded segment", null, null)
+        })
+    }
+
     fun readRaceChrono(reader: Reader, id: String, label: String): List<TelemetryLap> {
         var header: List<String>? = null
         var units: List<String>? = null
@@ -147,7 +157,7 @@ object SectorTelemetry {
     private data class NativeFix(val ns: Long, val point: TelemetryPoint)
     private data class Pedal(val ns: Long, val percent: Double)
 
-    private fun readNative(reader: Reader, id: String, label: String, start: Double, finish: Double): TelemetryLap {
+    private fun readNative(reader: Reader, id: String, label: String, start: Double?, finish: Double?): TelemetryLap {
         var header: Map<String, Int>? = null
         val fixes = mutableListOf<NativeFix>()
         val pedals = mutableListOf<Pedal>()
@@ -155,7 +165,10 @@ object SectorTelemetry {
         var lastUtc: Double? = null
         var day = 0.0
         var distance = 0.0
-        val warnings = listOf("Timing uses recorded GPS start/finish crossings. G channels are GPS-derived motion estimates.")
+        val warnings = if (start == null) listOf(
+            "Recorded segment from first to last GPS fix; no timed lap boundaries were recorded. " +
+                "Duration is recording coverage, not a verified lap time. G channels are GPS-derived motion estimates."
+        ) else listOf("Timing uses recorded GPS start/finish crossings. G channels are GPS-derived motion estimates.")
         Csv.forEachRecord(reader) { row ->
             if (header == null) {
                 header = row.withIndex().associate { it.value.removePrefix("\uFEFF") to it.index }
@@ -193,7 +206,7 @@ object SectorTelemetry {
             fixes += NativeFix(ns, TelemetryPoint(time, distance, position,
                 number("speed_kmh")?.div(3.6), number("accel_lateral_g"), number("accel_longitudinal_g")))
         }
-        val offset = if (fixes.isNotEmpty())
+        val offset = if (start != null && fixes.isNotEmpty())
             kotlin.math.floor((start - fixes.first().point.timeSeconds + 10) / 86400) * 86400 else 0.0
         val orderedPedals = pedals.sortedBy { it.ns }
         var pedalIndex = 0
@@ -219,13 +232,15 @@ object SectorTelemetry {
             if (b.timeSeconds - a.timeSeconds > 1) return null
             return SectorAnalysis.interpolate(a, b, t)
         }
-        val first = boundary(start)
-        val last = boundary(finish)
+        val rangeStart = start ?: points.firstOrNull()?.timeSeconds
+        val rangeFinish = finish ?: points.lastOrNull()?.timeSeconds
+        val first = rangeStart?.let(::boundary)
+        val last = rangeFinish?.let(::boundary)
         if (first == null || last == null) return TelemetryLap(id, label, emptyList(), complete = false,
-            warnings = warnings + "GPS does not bracket the timed start/finish; run excluded.")
-        val trimmed = listOf(first) + points.filter { it.timeSeconds > start && it.timeSeconds < finish } + last
+            warnings = warnings + "GPS does not bracket the recorded range; segment excluded.")
+        val trimmed = listOf(first) + points.filter { it.timeSeconds > first.timeSeconds && it.timeSeconds < last.timeSeconds } + last
         return TelemetryLap(id, label, trimmed.map {
-            it.copy(timeSeconds = it.timeSeconds - start, distanceMeters = it.distanceMeters - first.distanceMeters)
+            it.copy(timeSeconds = it.timeSeconds - first.timeSeconds, distanceMeters = it.distanceMeters - first.distanceMeters)
         }, warnings = warnings)
     }
 }

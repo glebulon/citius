@@ -10,6 +10,40 @@ import org.junit.rules.TemporaryFolder
 class SectorTelemetryTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun recordedSessionReadsItsOwnUnifiedCsvWithoutImportOrAutocrossMetadata() {
+        val dir = temp.newFolder("20261106-163245")
+        val header = SessionLog.UNIFIED_CSV_HEADER
+        val rows = (0..8).map { i ->
+            val values = mapOf<String, Any?>(
+                "elapsed_ns" to (1_000_000_000L + i * 500_000_000L),
+                "source" to "gps", "gps_utc" to String.format(java.util.Locale.US, "1200%06.3f", i * 0.5),
+                "latitude" to (42 + Math.toDegrees(i * 5 / 6371008.8)), "longitude" to -71,
+                "speed_kmh" to 36
+            )
+            Csv.row(header.split(",").map { values[it] })
+        }
+        File(dir, "${dir.name}.csv").writeText(header + "\n" + rows.joinToString("\n"))
+        // Internal table files must not be mistaken for the unified session CSV.
+        File(dir, "gps.csv").writeText("internal table")
+        val lap = SectorTelemetry.readSession(dir).single()
+        assertEquals(9, lap.samples.size)
+        assertEquals(0.0, lap.samples.first().timeSeconds, 1e-8)
+        assertEquals(4.0, lap.samples.last().timeSeconds, 1e-8)
+        assertEquals(40.0, lap.samples.last().distanceMeters, 0.001)
+        assertTrue(lap.label.contains("recorded segment"))
+        assertTrue(lap.warnings.any { it.contains("no timed lap boundaries") })
+        assertTrue(lap.samples.all { it.pedalPercent == null && it.lateralG == null })
+        assertEquals(4.0, SectorAnalysis.analyze(listOf(lap)).bestLapSeconds!!, 1e-8)
+    }
+
+    @Test fun recordedSessionWithNoGpsDoesNotInventTelemetry() {
+        val dir = temp.newFolder("empty-gps")
+        File(dir, "${dir.name}.csv").writeText(SessionLog.UNIFIED_CSV_HEADER + "\n")
+        val lap = SectorTelemetry.readSession(dir).single()
+        assertFalse(lap.complete)
+        assertTrue(lap.samples.isEmpty())
+    }
+
     private fun raceChrono(rows: List<List<Any?>>, speedUnit: String = "m/s") = listOf(
         "RaceChrono test export",
         "Session title,SYNTHETIC TEST",
@@ -76,7 +110,7 @@ class SectorTelemetryTest {
             Csv.row(header.split(",").map { values[it] })
         }
         File(dir, "run-001.csv").writeText(header + "\n" + rows.joinToString("\n"))
-        val lap = SectorTelemetry.readAutocross(dir).single()
+        val lap = SectorTelemetry.readSession(dir).single()
         assertTrue(lap.complete)
         assertEquals(0.0, lap.samples.first().timeSeconds, 1e-8)
         assertEquals(3.5, lap.samples.last().timeSeconds, 1e-8)

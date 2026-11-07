@@ -18,6 +18,10 @@
       color: #f7f4e8; background: #163734; font-size: 23px;
       font-family: 'Oxanium', sans-serif; }
     button.follow { font-size: 17px; background: #d95c35; }
+    #editor { display: none; position: absolute; bottom: 28px; left: 8px; right: 8px;
+      padding: 10px; background: #f6f4e9f5; border-radius: 6px; font: 13px 'Oxanium', sans-serif; }
+    #editor input { width: 100%; }
+    #editor button { width: 64px; height: 34px; font-size: 16px; }
     .credit { bottom: 0; right: 0; padding: 4px 6px; background: #ffffffe8; }
     .credit a { color: #164e76; }
   </style>
@@ -29,6 +33,13 @@
     <button id="zoomIn" aria-label="Zoom in">+</button>
     <button id="zoomOut" aria-label="Zoom out">-</button>
     <button class="follow" id="follow" aria-label="Follow GPS">GPS</button>
+  </div>
+  <div id="editor">
+    <div id="directionHelp">Rotate with two fingers or the buttons. Drive toward the arrow.</div>
+    <button id="rotateLeft" aria-label="Rotate map left">↶</button>
+    <button id="rotateRight" aria-label="Rotate map right">↷</button>
+    <label id="widthLabel" for="gateWidth"></label>
+    <input id="gateWidth" type="range" min="1" max="100" step="0.5" value="10" aria-label="Gate width in meters">
   </div>
   <div class="credit">&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></div>
   <script>
@@ -49,6 +60,12 @@
     let dragging = false;
     let lastPinch = 0;
     let framePending = false;
+    let rotation = 0;
+    let lastAngle = null;
+    let editWidth = 10;
+    let editStaging = false;
+    let staging = null;
+    let editingTarget = 0;
 
     function project(lat, lon) {
       const scale = tileSize * Math.pow(2, zoom);
@@ -87,12 +104,17 @@
       const height = canvas.clientHeight;
       context.fillStyle = "#dce5df";
       context.fillRect(0, 0, width, height);
+      context.save();
+      context.translate(width / 2, height / 2);
+      context.rotate(rotation);
+      context.translate(-width / 2, -height / 2);
       const origin = project(center.lat, center.lon);
       const count = Math.pow(2, zoom);
       const left = origin.x - width / 2;
       const top = origin.y - height / 2;
-      for (let x = Math.floor(left / tileSize); x <= Math.floor((left + width) / tileSize); x++) {
-        for (let y = Math.floor(top / tileSize); y <= Math.floor((top + height) / tileSize); y++) {
+      const radius = Math.hypot(width, height) / 2;
+      for (let x = Math.floor((origin.x - radius) / tileSize); x <= Math.floor((origin.x + radius) / tileSize); x++) {
+        for (let y = Math.floor((origin.y - radius) / tileSize); y <= Math.floor((origin.y + radius) / tileSize); y++) {
           if (y < 0 || y >= count) continue;
           const wrapped = ((x % count) + count) % count;
           const key = `${zoom}/${wrapped}/${y}`;
@@ -126,12 +148,14 @@
       }
       if (course) {
         const gates = [
-          { line: course.start, offset: -course.buffer, color: "#8a9a94", dash: [4, 4] },
-          { line: course.start, offset: 0, color: "#1d9e57", dash: [] },
-          { line: course.finish, offset: 0, color: "#e35c32", dash: [] },
-          { line: course.finish, offset: course.buffer, color: "#8a9a94", dash: [4, 4] }
+          { target: 1, line: course.start, offset: -course.buffer, color: "#8a9a94", dash: [4, 4] },
+          { target: 1, line: course.start, offset: 0, color: "#1d9e57", dash: [] },
+          { target: 2, line: course.finish, offset: 0, color: "#e35c32", dash: [] },
+          { target: 2, line: course.finish, offset: course.buffer, color: "#8a9a94", dash: [4, 4] }
         ];
         for (const g of gates) {
+          if (placing && g.target === editingTarget) continue;
+          if (staging && g.target === 1 && g.offset !== 0) continue;
           const mpp = 111320 * Math.cos(g.line.lat * Math.PI / 180);
           const rad = g.line.heading * Math.PI / 180;
           const hx = Math.sin(rad), hy = Math.cos(rad);
@@ -178,15 +202,36 @@
         context.strokeStyle = "white";
         context.stroke();
       }
+      const pixelsPerMeter = tileSize * Math.pow(2, zoom) /
+        (40075016.686 * Math.cos(center.lat * Math.PI / 180));
+      if (staging && !(placing && editStaging)) {
+        const pixel = project(staging.lat, staging.lon);
+        context.beginPath();
+        context.arc(pixel.x - left, pixel.y - top, staging.radius * pixelsPerMeter, 0, Math.PI * 2);
+        context.fillStyle = '#3970d033'; context.fill();
+        context.strokeStyle = '#3970d0'; context.lineWidth = 3; context.stroke();
+      }
+      context.restore();
       if (placing) {
         const cx = canvas.clientWidth / 2, cy = canvas.clientHeight / 2;
         context.beginPath();
-        context.moveTo(cx - 16, cy); context.lineTo(cx + 16, cy);
-        context.moveTo(cx, cy - 16); context.lineTo(cx, cy + 16);
-        context.arc(cx, cy, 8, 0, Math.PI * 2);
-        context.strokeStyle = "#163734";
-        context.lineWidth = 2;
+        if (editStaging) {
+          context.arc(cx, cy, editWidth * pixelsPerMeter, 0, Math.PI * 2);
+          context.fillStyle = '#3970d033'; context.fill();
+        } else {
+          const half = editWidth * pixelsPerMeter / 2;
+          context.moveTo(cx - half, cy); context.lineTo(cx + half, cy);
+          context.moveTo(cx - half, cy - 7); context.lineTo(cx - half, cy + 7);
+          context.moveTo(cx + half, cy - 7); context.lineTo(cx + half, cy + 7);
+          context.moveTo(cx, cy + 32); context.lineTo(cx, cy - 46);
+          context.moveTo(cx - 10, cy - 34); context.lineTo(cx, cy - 46); context.lineTo(cx + 10, cy - 34);
+        }
+        context.strokeStyle = editStaging ? '#3970d0' : '#d95c35';
+        context.lineWidth = 3;
         context.stroke();
+        context.fillStyle = '#163734'; context.font = "bold 14px Oxanium"; context.textAlign = 'center';
+        context.fillText(editStaging ? 'STAGING' : 'DRIVE THIS WAY ↑', cx, cy - 60);
+        context.textAlign = 'start';
       }
     }
 
@@ -202,9 +247,41 @@
     };
 
     window.mapCenter = function() { return center.lat + "," + center.lon; };
+    window.gateSelection = function() {
+      const heading = ((-rotation * 180 / Math.PI) % 360 + 360) % 360;
+      return [center.lat, center.lon, heading, editWidth].join(',');
+    };
+    window.editGate = function(lat, lon, heading, width, isStaging, target = 1) {
+      if (Number.isFinite(lat) && Number.isFinite(lon)) center = {lat, lon};
+      rotation = -heading * Math.PI / 180;
+      editWidth = width; editStaging = isStaging;
+      editingTarget = isStaging ? 3 : target;
+      zoom = Math.max(zoom, 19);
+      const slider = document.getElementById('gateWidth');
+      slider.min = isStaging ? 1 : 0.1;
+      slider.step = 0.1;
+      slider.max = Math.max(100, width);
+      slider.value = width;
+      updateWidthLabel();
+      document.getElementById('directionHelp').textContent = isStaging ?
+        'Place the circle where you wait before START. Recording begins here.' :
+        'Rotate with two fingers or the buttons. Drive toward the arrow.';
+      window.setPlacement(true);
+    };
+    function updateWidthLabel() {
+      document.getElementById('widthLabel').textContent =
+        (editStaging ? 'Staging radius: ' : 'Gate width: ') + editWidth + ' m';
+    }
+    document.getElementById('gateWidth').oninput = event => {
+      editWidth = Number(event.target.value); updateWidthLabel(); scheduleDraw();
+    };
+    document.getElementById('rotateLeft').onclick = () => { rotation -= Math.PI / 36; scheduleDraw(); };
+    document.getElementById('rotateRight').onclick = () => { rotation += Math.PI / 36; scheduleDraw(); };
 
     window.setPlacement = function(on) {
       placing = !!on;
+      document.getElementById('editor').style.display = placing ? 'block' : 'none';
+      if (!placing) rotation = 0;
       if (placing) setFollow(false);
       scheduleDraw();
     };
@@ -219,7 +296,10 @@
       scheduleDraw();
     };
 
-    window.clearCourse = function() { course = null; scheduleDraw(); };
+    window.setStaging = function(lat, lon, radius) {
+      staging = lat == null || lon == null ? null : {lat, lon, radius}; scheduleDraw();
+    };
+    window.clearCourse = function() { course = null; staging = null; scheduleDraw(); };
 
     function setFollow(enabled) {
       follow = enabled;
@@ -239,6 +319,11 @@
     canvas.addEventListener("pointerdown", event => {
       canvas.setPointerCapture(event.pointerId);
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        lastAngle = Math.atan2(b.y - a.y, b.x - a.x);
+        lastPinch = Math.hypot(a.x - b.x, a.y - b.y);
+      }
       dragging = true;
     });
     canvas.addEventListener("pointermove", event => {
@@ -248,6 +333,10 @@
       if (pointers.size === 2) {
         const [a, b] = [...pointers.values()];
         const distance = Math.hypot(a.x - b.x, a.y - b.y);
+        const angle = Math.atan2(b.y - a.y, b.x - a.x);
+        if (placing && lastAngle !== null) rotation += angle - lastAngle;
+        lastAngle = angle;
+        scheduleDraw();
         if (lastPinch && distance > lastPinch * 1.35) { changeZoom(1); lastPinch = distance; }
         else if (lastPinch && distance < lastPinch / 1.35) { changeZoom(-1); lastPinch = distance; }
         else if (!lastPinch) lastPinch = distance;
@@ -255,13 +344,15 @@
       }
       if (!dragging) return;
       const pixel = project(center.lat, center.lon);
-      center = unproject(pixel.x - (event.clientX - previous.x),
-                         pixel.y - (event.clientY - previous.y));
+      const dx = event.clientX - previous.x, dy = event.clientY - previous.y;
+      center = unproject(pixel.x - (dx * Math.cos(rotation) + dy * Math.sin(rotation)),
+                         pixel.y - (-dx * Math.sin(rotation) + dy * Math.cos(rotation)));
       setFollow(false);
     });
     function release(event) {
       pointers.delete(event.pointerId);
       lastPinch = 0;
+      lastAngle = null;
       dragging = pointers.size > 0;
     }
     canvas.addEventListener("pointerup", release);

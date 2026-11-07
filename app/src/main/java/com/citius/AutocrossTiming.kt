@@ -34,17 +34,21 @@ data class TimingLine(
 
 /**
  * Autocross course: separate [start] and [finish] timing lines plus a
- * [bufferMeters] trigger distance (default 10 ft = 3.048 m). Recording begins
- * crossing a parallel gate [bufferMeters] before the start line and ends
- * crossing a parallel gate the same distance after the finish line; timing
- * itself runs exactly from the start crossing to the finish crossing.
+ * [staging] area where recording begins, even while stationary. Timing runs
+ * exactly from start to finish; recording ends [bufferMeters] after finish.
+ * Older courses without staging retain the pre-start buffer trigger.
  */
 data class Course(
     val start: TimingLine,
     val finish: TimingLine,
-    val bufferMeters: Double = 3.048
+    val bufferMeters: Double = 3.048,
+    val staging: GeoPoint? = null,
+    val stagingRadiusMeters: Double = 10.0
 ) {
     init {
+        require(stagingRadiusMeters.isFinite() && stagingRadiusMeters in 1.0..100.0) {
+            "Staging radius must be between 1 and 100 meters"
+        }
         require(bufferMeters.isFinite() && bufferMeters > 0.0 && bufferMeters <= 100.0) {
             "Buffer must be between 0 and 100 meters"
         }
@@ -62,7 +66,7 @@ sealed interface AutoEvent {
     /** Interpolated phone monotonic `elapsedRealtimeNanos` at the crossing; use for log markers. */
     val receivedNanos: Long
 
-    /** Crossed the pre-start trigger gate; recording should start now. */
+    /** Entered staging, staged manually, or crossed a legacy pre-start trigger. */
     data class RecordingStarted(
         override val runIndex: Int,
         override val utcSeconds: Double,
@@ -188,6 +192,14 @@ class AutocrossTiming(
         hasPrev = false
     }
 
+    /** Start recording while waiting in staging; the timer still waits for the start gate. */
+    fun stage(utcSeconds: Double, receivedNanos: Long): AutoEvent.RecordingStarted? {
+        if (state != State.ARMED || !utcSeconds.isFinite()) return null
+        runIndex++
+        state = State.RECORDING_PRE_START
+        return AutoEvent.RecordingStarted(runIndex, utcSeconds, receivedNanos)
+    }
+
     /**
      * Consumes one fix and returns the events it triggered (possibly several in
      * one segment, in crossing order). Rejected or non-triggering fixes return
@@ -216,6 +228,13 @@ class AutocrossTiming(
         }
 
         val p = project(GeoPoint(fix.latitude, fix.longitude))
+        course.staging?.let { staging ->
+            val s = project(staging)
+            if (state == State.ARMED && kotlin.math.hypot(p[0] - s[0], p[1] - s[1]) <= course.stagingRadiusMeters) {
+                anchor(p[0], p[1])
+                return listOfNotNull(stage(lastUtcSec, fix.receivedNanos))
+            }
+        }
         val delta = lastUtcSec - prevUtcSec
         val arrivalGap = fix.receivedNanos - prevNanos
         if (!hasPrev || delta > maxGapSeconds || arrivalGap > maxGapNanos) {
@@ -253,7 +272,7 @@ class AutocrossTiming(
             val utc = prevUtc + delta * t
             val nanos = prevNanos + ((fix.receivedNanos - prevNanos) * t).roundToLong()
             when (state) {
-                State.ARMED -> if (gateIndex == 0) {
+                State.ARMED -> if (gateIndex == 0 && course.staging == null) {
                     runIndex++
                     state = State.RECORDING_PRE_START
                     events += AutoEvent.RecordingStarted(runIndex, utc, nanos)

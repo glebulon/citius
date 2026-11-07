@@ -10,6 +10,23 @@ import org.junit.rules.TemporaryFolder
 class SessionLogTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun clockDiagnosticMetadataIsIncludedInTheSharedSessionCsv() {
+        val first = CameraClockDiagnostic.measure(PhoneStamp(1000, 1000000000), PhoneStamp(1020, 1020000000), 1015, null)
+        val value = CameraClockDiagnostic.measure(PhoneStamp(1200, 1200000000), PhoneStamp(1220, 1220000000), 1215, first)
+        val log = SessionLog.start(tmp.root, emptyMap(), PhoneStamp(1000, 1000000000))
+        log.cameraDiagnostic(value, "diagnostic")
+        log.close()
+        val rows = mutableListOf<List<String>>()
+        Csv.forEachRecord(log.csvFile.reader()) { rows += it }
+        assertEquals(rows.first().size, rows.last().size)
+        val row = rows.first().zip(rows.last()).toMap()
+        assertEquals("camera_sync", row["source"])
+        assertEquals("1215", row["camera_media_time"])
+        assertEquals("10.500", row["clock_uncertainty_ms"])
+        assertTrue(row["detail"]!!.contains("camera_minus_phone_ms=5.000000"))
+        assertTrue(row["detail"]!!.contains("sync_status=measured"))
+    }
+
     @Test fun logsClockWritePayloadAndBothMonotonicBrackets() {
         val log = SessionLog.start(tmp.root, emptyMap(), PhoneStamp(1794000772000L, 1000000000L))
         val request = CameraClockRequest.fromPhone(1794000772089L, -18000000)

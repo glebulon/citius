@@ -249,6 +249,18 @@ class SessionLog private constructor(
         }
     }
 
+    /** Explicit clock metadata in the same CSV shared with the web alignment app. */
+    fun cameraDiagnostic(value: CameraClockDiagnostic, phase: String, loggedAtNs: Long = value.midpointNs) {
+        val values = mapOf<String, Any?>(
+            "elapsed_ns" to loggedAtNs, "phone_utc_ms" to utcMs(loggedAtNs),
+            "iso_utc" to Instant.ofEpochMilli(utcMs(loggedAtNs)), "source" to "camera_sync",
+            "camera_action" to "clock_diagnostic", "camera_outcome" to value.status,
+            "detail" to value.detail(phase), "camera_media_time" to value.raw,
+            "probe_rtt_ms" to fmt3(value.rttMs), "clock_uncertainty_ms" to fmt3(value.uncertaintyMs)
+        )
+        enqueue { writeUnifiedCsv(Csv.row(UNIFIED_CSV_HEADER.split(',').map { values[it] })) }
+    }
+
     /**
      * A GNSS clock reference point: [gnssUtcMs] is the receiver's own UTC fix
      * time (Location.time) stamped on the phone clock via

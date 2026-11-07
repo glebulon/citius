@@ -134,6 +134,11 @@ class AutocrossSession private constructor(val dir: File) {
                 append("finish_heading_deg=${course.finish.headingDeg}\n")
                 append("finish_width_m=${course.finish.widthMeters}\n")
                 append("buffer_m=${course.bufferMeters}\n")
+                course.staging?.let {
+                    append("staging_lat=${it.latitude}\n")
+                    append("staging_lon=${it.longitude}\n")
+                }
+                append("staging_radius_m=${course.stagingRadiusMeters}\n")
                 append("start_utc=${Instant.ofEpochMilli(now.epochMs)}\n")
                 append("start_epoch_ms=${now.epochMs}\n")
                 append("start_elapsed_ns=${now.elapsedNs}\n")
@@ -160,7 +165,9 @@ class AutocrossSession private constructor(val dir: File) {
                         d("start_heading_deg")!!, d("start_width_m")!!),
                     TimingLine(GeoPoint(d("finish_lat")!!, d("finish_lon")!!),
                         d("finish_heading_deg")!!, d("finish_width_m")!!),
-                    d("buffer_m") ?: 3.048
+                    d("buffer_m") ?: 3.048,
+                    d("staging_lat")?.let { lat -> GeoPoint(lat, d("staging_lon")!!) },
+                    d("staging_radius_m") ?: 10.0
                 )
             } catch (e: Exception) {
                 null

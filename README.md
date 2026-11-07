@@ -84,29 +84,53 @@ To copy the logs to a PC:
 
 ## Autocross sessions
 
+## Camera clock diagnostics
+
+Tap **DIAGNOSTICS** beside the camera status to check the phone UTC time,
+camera media-clock reading, measured camera-minus-phone offset, read latency,
+uncertainty, and sync status. **CHECK CLOCK NOW** only reads the clock;
+**SET CAMERA TO PHONE TIME** sends phone time while the camera is idle.
+The SDK cannot read back the camera's wall clock, so the menu distinguishes
+phone time sent from a measured media-clock mapping. Zero, frozen, unknown-unit,
+and failed readings do not establish synchronization. Checks older than 30 s
+are labeled stale.
+
+Session CSVs include `source=camera_sync` metadata with the signed offset,
+clock kind/unit, phone UTC and monotonic probe brackets, uncertainty, and status.
+Checks made during recording are exported automatically; a recent pre-session
+check is also captured when logging starts. The web alignment app can apply
+this mapping to a matching video media timestamp. It never treats the media
+clock as the camera's displayed date/time.
+
+## Autocross course setup
+
 **AUTOCROSS** opens a course setup dialog separate from manual **START LOG**
 (the two modes are mutually exclusive). For each of the start and finish
 gates you set:
 
 - the gate center, either from the current GPS position (requires a fix
-  younger than 2 seconds) or by panning/zooming the map under a crosshair and
-  tapping **USE CENTER**;
-- the heading — the direction of travel in degrees clockwise from north
-  (optionally captured from a fresh moving GPS course);
-- the gate width in meters (default 10).
+  younger than 2 seconds) or by panning/zooming the map and tapping **SAVE**;
+- the travel direction by rotating the map with two fingers or the rotation
+  buttons until the course goes toward the upward arrow;
+- the gate width in meters (default 10), with a slider and a live line preview
+  on the map, or a numeric width in the setup dialog.
 
-The record buffer (default 3.048 m = 10 ft) sets two extra parallel gates: one
-before the start line and one after the finish line. **ARM SESSION** creates a
+Set a **STAGING AREA** where you wait before the start, with its position and
+radius on the map. Entering this circle starts telemetry and camera recording,
+including when already stationary inside it when arming. **STAGE NOW** also
+starts recording manually before a run. The timer waits for the start line.
+The finish buffer (default 3.048 m = 10 ft) controls how far past the finish
+recording continues. **ARM SESSION** creates a
 flat session folder `autox-<yyyyMMdd-HHmmss>` immediately and stays armed
 until **END SESSION**:
 
-- crossing the pre-start gate opens a `run-NNN` log (`.fit`, `.csv`, and
+- staging opens a `run-NNN` log (`.fit`, `.csv`, and
   `run-NNN-*` tables) and starts camera recording;
 - crossing the start line starts the timer; crossing the finish line stops
   it. Both times are interpolated between GPS samples using the fix's own GPS
   UTC clock, and the duration excludes the buffers;
 - crossing the post-finish gate stops recording and closes the run log; the
-  next approach starts the next run.
+  next visit to staging starts the next run, after camera finalization.
 
 `runs.csv` in the session folder summarizes every run (GPS start/finish
 times, duration, `completed`/`aborted` status). Ending the session mid-run
@@ -117,8 +141,9 @@ armed. Export options offer the whole session (run files plus `runs.csv`),
 individual runs, and a run results list.
 
 Times are **GPS-derived estimates, not official timing**. BLE camera latency,
-GPS position error (typically meters at autocross speeds), and the 10 ft
-trigger buffer all add uncertainty, and no frame-exact video boundary is
+GPS position error (typically meters at autocross speeds), and camera startup
+time all add uncertainty. Stage early and check CAMERA RECORDING before
+launching; no frame-exact video boundary is
 claimed. Fixes with stale (>2 s), duplicated, or backward GPS timestamps are
 never bridged into inferred crossings.
 

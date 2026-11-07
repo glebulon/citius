@@ -48,6 +48,25 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      * scheduled it ("start" | "recording" | "stop").
      */
     var clock: ((before: PhoneStamp, after: PhoneStamp, mediaTime: Long, phase: String) -> Unit)? = null
+    var diagnosticSink: ((CameraClockDiagnostic, String) -> Unit)? = null
+    var diagnostic: CameraClockDiagnostic? = null
+        private set
+    /** Recent clock checks, oldest first, for the diagnostics dialog. */
+    val diagnostics = ArrayDeque<CameraClockDiagnostic>()
+    /** Raw values from the SDK's clock-related options, newest last. */
+    val optionReads = ArrayDeque<String>()
+
+    private fun noteOptionRead(line: String) {
+        optionReads.addLast(line)
+        while (optionReads.size > 20) optionReads.removeFirst()
+    }
+
+    private fun noteDiagnostic(value: CameraClockDiagnostic, phase: String) {
+        diagnostics.addLast(value)
+        while (diagnostics.size > 30) diagnostics.removeFirst()
+        diagnosticSink?.invoke(value, phase)
+    }
+    private var diagnosticAnchor: CameraClockDiagnostic? = null
     var state = CameraState()
         private set
 
@@ -87,13 +106,16 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
 
     /** One clock probe: phone stamps bracketing fetchMediaTime. Never throws. */
     private suspend fun probeMediaTime(device: CameraDevice, phase: String) {
+        val before = PhoneStamp.now()
         try {
-            val before = PhoneStamp.now()
             val mediaTime = withTimeout(1500) { device.system.fetchMediaTime().getOrThrow() }
             val after = PhoneStamp.now()
             // Some BLE firmware returns zero instead of a usable media clock.
             // It is not a clock reference and must not produce empty clock rows.
             if (mediaTime <= 0L) {
+                diagnostic = null
+                diagnosticAnchor = null
+                noteDiagnostic(CameraClockDiagnostic.measure(before, after, mediaTime, null), phase)
                 update { copy(clockStatus = "Phone time sent; camera media clock unavailable") }
                 if (!mediaTimeErrorReported) {
                     mediaTimeErrorReported = true
@@ -103,7 +125,18 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 return
             }
             clock?.invoke(before, after, mediaTime, phase)
+            val measured = CameraClockDiagnostic.measure(before, after, mediaTime, diagnosticAnchor)
+            diagnostic = measured
+            if (diagnosticAnchor == null || measured.midpointNs - diagnosticAnchor!!.midpointNs >= 100_000_000L)
+                diagnosticAnchor = measured
+            noteDiagnostic(measured, phase)
+            update { copy(clockStatus = if (measured.status == "measured")
+                "Media clock measured; wall time unverified" else "Media clock unverified; check diagnostics") }
         } catch (error: Exception) {
+            diagnostic = null
+            diagnosticAnchor = null
+            noteDiagnostic(CameraClockDiagnostic.measure(before, PhoneStamp.now(), 0, null), phase)
+            update { copy(clockStatus = "Camera clock unavailable: ${describe(error)}") }
             if (!mediaTimeErrorReported) {
                 mediaTimeErrorReported = true
                 val stamp = PhoneStamp.now()
@@ -115,6 +148,42 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
 
     private suspend fun probeMediaTimeBurst(device: CameraDevice, phase: String) {
         repeat(5) { probeMediaTime(device, phase) }
+    }
+
+    /** Read-only: checking the clocks never changes the camera time. */
+    fun checkClock() {
+        val device = connectedCamera()
+        task("Checking camera clock") {
+            repeat(3) { index ->
+                probeMediaTime(device, "diagnostic")
+                if (index < 2) delay(200)
+            }
+            // Raw reads of every clock-related option the SDK exposes. MEDIA_TIME
+            // answers 0 while idle because the media pipeline is not running;
+            // the MEDIA_OFFSET family is the camera's own media-clock↔RTC map.
+            val reads = listOf<Pair<String, suspend () -> String>>(
+                "mediaTime(cached)" to { device.system.getMediaTime().toString() },
+                "mediaOffset" to { device.system.fetchMediaOffset().getOrThrow() },
+                "mediaOffsetV2" to { device.system.fetchMediaOffsetV2().getOrThrow() },
+                "mediaOffsetV3" to { device.system.fetchMediaOffsetV3().getOrThrow() },
+                "mediaOffsetV6" to { device.system.fetchMediaOffsetV6().getOrThrow() },
+                "activateTime" to { device.system.fetchActivateTime().getOrThrow().toString() },
+            )
+            for ((name, read) in reads) {
+                val value = runCatching { withTimeout(2000) { read() } }
+                    .getOrElse { "ERR ${describe(it)}" }
+                noteOptionRead("$name=$value")
+            }
+        }
+    }
+
+    fun synchronizeClock() {
+        val device = connectedCamera()
+        check(!state.recording) { "Stop recording before setting camera time" }
+        task("Sending phone time to camera") {
+            check(!device.capture.isWorking()) { "Camera is recording; time was not changed" }
+            syncPhoneClock(device, "diagnostic")
+        }
     }
 
     fun scan(onFinished: (List<BleDeviceCore>) -> Unit) {
@@ -270,6 +339,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         runCatching { camera?.stopScan() }
         runCatching { camera?.release() }
         camera = null
+        diagnostic = null
+        diagnosticAnchor = null
         mediaTimeErrorReported = false
     }
 
@@ -311,6 +382,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private suspend fun syncPhoneClock(device: CameraDevice, phase: String): Boolean {
         val before = PhoneStamp.now()
         val request = CameraClockRequest.fromPhone(before.epochMs, TimeZone.getDefault().getOffset(before.epochMs))
+        diagnostic = null
+        diagnosticAnchor = null
         try {
             withTimeout(5000) {
                 device.system.setLocalTime(LocalTime(request.utcSeconds, request.timeZoneSeconds)).getOrThrow()

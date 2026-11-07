@@ -46,6 +46,13 @@ class AutocrossSessionTest {
         assertEquals(course, loaded)
     }
 
+    @Test fun stagingAreaAndGateWidthsSurviveReload() {
+        val staged = course.copy(start = course.start.copy(widthMeters = 4.5),
+            staging = GeoPoint(42.0, -71.0003), stagingRadiusMeters = 7.5)
+        val session = AutocrossSession.create(tmp.root, emptyMap(), staged, PhoneStamp(1_000_000L, 0L))
+        assertEquals(staged, AutocrossSession.loadCourse(session.dir))
+    }
+
     @Test
     fun runStemsAreUniqueAndSequential() {
         val session = create()

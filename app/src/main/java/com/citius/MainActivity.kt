@@ -81,8 +81,10 @@ class MainActivity : Activity() {
     private var runTimingSink: InstaCamera.TimingSink? = null
     private var cameraArbiter: CameraReconciler? = null
     private var mapPickTarget: Int = 0 // 0 = none, 1 = start, 2 = finish
+    private val mapHiddenViews = mutableListOf<Pair<View, Int>>()
     private var startDraft = GateDraft()
     private var finishDraft = GateDraft()
+    private var stagingDraft = GateDraft(width = "10")
     private var bufferDraft = "3.048"
 
     private class GateDraft(var point: GeoPoint? = null, var heading: String = "", var width: String = "10")
@@ -94,6 +96,7 @@ class MainActivity : Activity() {
     private lateinit var exportButton: Button
     private lateinit var sessionsButton: Button
     private lateinit var autocrossButton: Button
+    private lateinit var stageButton: Button
     private lateinit var autoStatus: TextView
     private lateinit var logStatus: TextView
     private lateinit var gpsButton: Button
@@ -117,6 +120,7 @@ class MainActivity : Activity() {
             if (obdClient != null) renderObd()
             renderLog()
             if (autoEngine != null) renderAuto()
+            if (::camera.isInitialized) updateCameraDiagnostics()
             handler.postDelayed(this, 1000)
         }
     }
@@ -125,6 +129,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         buildScreen()
         camera = InstaCamera(application, ::renderCamera)
+        camera.diagnosticSink = { value, phase ->
+            (session ?: pendingRunClose)?.cameraDiagnostic(value, phase)
+        }
         renderCamera(camera.state)
         renderLog()
         handler.postDelayed(tick, 1000)
@@ -192,6 +199,11 @@ class MainActivity : Activity() {
             setOnClickListener { if (autoEngine != null) confirmEndAutocross() else autocrossClicked() }
         }
         autoRow.addView(autocrossButton, LinearLayout.LayoutParams(dp(108), dp(30)))
+        stageButton = actionButton("STAGE NOW").apply {
+            visibility = View.GONE
+            setOnClickListener { stageNow() }
+        }
+        autoRow.addView(stageButton, LinearLayout.LayoutParams(dp(100), dp(30)))
 
         val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         root.addView(controls, rowHeight(50))
@@ -227,10 +239,12 @@ class MainActivity : Activity() {
         val cameraPanel = panelLayout()
         root.addView(cameraPanel, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(8) })
         cameraStatus = label("", 12, muted)
-        cameraStatus.setOnClickListener {
-            cameraArbiter?.let { a -> if (a.failed) { a.retry(); renderAuto() } }
-        }
-        cameraPanel.addView(cameraStatus, LinearLayout.LayoutParams(-1, -1))
+        cameraStatus.setOnClickListener { showCameraDiagnostics() }
+        val cameraRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        cameraRow.addView(cameraStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        cameraRow.addView(actionButton("DIAGNOSTICS").apply { setOnClickListener { showCameraDiagnostics() } },
+            LinearLayout.LayoutParams(dp(112), dp(32)))
+        cameraPanel.addView(cameraRow, LinearLayout.LayoutParams(-1, -1))
 
         mapPickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -241,7 +255,7 @@ class MainActivity : Activity() {
         root.addView(mapPickRow, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
         mapPickLabel = label("", 12, cream)
         mapPickRow.addView(mapPickLabel, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(10) })
-        val useCenter = actionButton("USE CENTER")
+        val useCenter = actionButton("SAVE")
         useCenter.setOnClickListener { useMapCenter() }
         mapPickRow.addView(useCenter, LinearLayout.LayoutParams(dp(100), dp(30)).apply { rightMargin = dp(6) })
         val cancelPick = actionButton("CANCEL").apply { background = rounded(panel) }
@@ -256,7 +270,7 @@ class MainActivity : Activity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     mapReady = true
                     lastFix?.let(::showOnMap)
-                    if (mapPickTarget != 0) map.evaluateJavascript("setPlacement(true)", null)
+                    if (mapPickTarget != 0) configureMapPick()
                     if (autoEngine != null) updateMapCourse() else previewDraftCourse()
                 }
             }
@@ -308,6 +322,7 @@ class MainActivity : Activity() {
             return null
         }
         session = log
+        camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         logButton.text = "STOP LOG"
@@ -493,9 +508,6 @@ class MainActivity : Activity() {
             if (info.runs != null) {
                 actions += "View run results" to { showRunResults(dir) }
             }
-            actions += "Analyze sectors" to {
-                startActivity(SectorAnalysisActivity.intent(this, dir.name))
-            }
             info.runFiles.filter { it.name.endsWith(".csv") }.forEach { runCsv ->
                 actions += "Share ${runCsv.name.removeSuffix(".csv")} (.CSV)" to {
                     shareFiles(listOf(runCsv), emailOnly = false)
@@ -507,6 +519,11 @@ class MainActivity : Activity() {
             // plus the clock references the PC overlay needs to sync video.
             actions += "Share session (.CSV)" to {
                 shareFiles(listOf(csv), emailOnly = false)
+            }
+        }
+        if (info.isAutocross || csv.isFile) {
+            actions += "Analyze sectors" to {
+                startActivity(SectorAnalysisActivity.intent(this, dir.name))
             }
         }
         actions += "Delete this session" to {
@@ -738,6 +755,7 @@ class MainActivity : Activity() {
             p.getString("start_heading", "")!!, p.getString("start_width", "10")!!)
         finishDraft = GateDraft(point("finish_lat", "finish_lon"),
             p.getString("finish_heading", "")!!, p.getString("finish_width", "10")!!)
+        stagingDraft = GateDraft(point("staging_lat", "staging_lon"), width = p.getString("staging_width", "10")!!)
         bufferDraft = p.getString("buffer", "3.048")!!
     }
 
@@ -753,6 +771,7 @@ class MainActivity : Activity() {
             }
             put(startDraft, "start")
             put(finishDraft, "finish")
+            put(stagingDraft, "staging")
             putString("buffer", bufferDraft)
             apply()
         }
@@ -799,29 +818,15 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         box.addView(fieldRow, rowHeight(40))
-        fieldRow.addView(label("Heading", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
-        val headingEdit = EditText(this).apply {
-            setText(draft.heading)
-            hint = "deg"
-            setupEdits["heading$target"] = this
-            setTextColor(cream); textSize = 12f
-        }
-        fieldRow.addView(headingEdit, LinearLayout.LayoutParams(0, -1, 1f))
-        val useCourse = actionButton("GPS COURSE")
-        useCourse.setOnClickListener {
-            val fix = freshFix()
-            val course = fix?.courseDeg
-            if (fix == null || course == null || (fix.speedKmh ?: 0.0) < 3.6) {
-                message("No fresh GPS course while moving; enter degrees clockwise from north.")
-            } else headingEdit.setText(String.format(Locale.US, "%.0f", course))
-        }
-        fieldRow.addView(useCourse, LinearLayout.LayoutParams(dp(84), dp(30)).apply { leftMargin = dp(6) })
+        val direction = actionButton(if (draft.heading.isBlank()) "SET TRAVEL DIRECTION ON MAP" else "EDIT DIRECTION / WIDTH ON MAP")
+        direction.setOnClickListener { captureDraftsFrom(); startMapPick(target) }
+        if (target != 3) fieldRow.addView(direction, LinearLayout.LayoutParams(-1, dp(34)))
         val widthRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         box.addView(widthRow, rowHeight(40))
-        widthRow.addView(label("Gate width (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
+        widthRow.addView(label(if (target == 3) "Staging radius (m)" else "Gate width (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
         val widthEdit = EditText(this).apply {
             setText(draft.width)
             setupEdits["width$target"] = this
@@ -840,6 +845,7 @@ class MainActivity : Activity() {
         setupEdits["width1"]?.text?.toString()?.trim()?.let { startDraft.width = it }
         setupEdits["heading2"]?.text?.toString()?.trim()?.let { finishDraft.heading = it }
         setupEdits["width2"]?.text?.toString()?.trim()?.let { finishDraft.width = it }
+        setupEdits["width3"]?.text?.toString()?.trim()?.let { stagingDraft.width = it }
         bufferEdit?.text?.toString()?.trim()?.let { bufferDraft = it }
     }
 
@@ -851,20 +857,22 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         content.addView(label(
-            "Heading is the direction of travel in degrees clockwise from north; " +
-                "each gate is a line across the course. Recording starts ${bufferDraft} m before " +
-                "the start line and stops ${bufferDraft} m after the finish.",
+            "Set each gate on the map. Rotate the map so you drive toward the arrow, then " +
+                "adjust the line width. Entering staging starts telemetry and camera recording; " +
+                "only crossing START begins the timer. Recording stops after the finish buffer.",
             11, muted), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         content.addView(gateEditor("START GATE", startDraft, 1),
             LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         content.addView(gateEditor("FINISH GATE", finishDraft, 2),
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        content.addView(gateEditor("STAGING AREA", stagingDraft, 3),
             LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         val bufferRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         content.addView(bufferRow, rowHeight(40))
-        bufferRow.addView(label("Record buffer (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
+        bufferRow.addView(label("After finish (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
         bufferEdit = EditText(this).apply {
             setText(bufferDraft)
             setTextColor(cream); textSize = 12f
@@ -890,7 +898,8 @@ class MainActivity : Activity() {
                 startDraft.width.toDoubleOrNull() ?: return null)
             val finish = TimingLine(finishDraft.point ?: return null, heading(finishDraft.heading) ?: return null,
                 finishDraft.width.toDoubleOrNull() ?: return null)
-            Course(start, finish, bufferDraft.toDoubleOrNull() ?: return null)
+            Course(start, finish, bufferDraft.toDoubleOrNull() ?: return null,
+                stagingDraft.point, stagingDraft.width.toDoubleOrNull() ?: return null)
         } catch (e: IllegalArgumentException) {
             null
         }
@@ -927,7 +936,11 @@ class MainActivity : Activity() {
                 return
             }
             startHeading == null || finishHeading == null -> {
-                message("Enter a heading in degrees clockwise from north for both gates.")
+                message("Set the travel direction for both gates on the map.")
+                return
+            }
+            stagingDraft.point == null || stagingDraft.width.toDoubleOrNull()?.let { it in 1.0..100.0 } != true -> {
+                message("Set a staging area before the start, with a radius between 1 and 100 meters.")
                 return
             }
             startWidth == null || startWidth !in 0.1..1000.0 ||
@@ -944,7 +957,7 @@ class MainActivity : Activity() {
             Course(
                 TimingLine(start.point!!, startHeading!!, startWidth!!),
                 TimingLine(finish.point!!, finishHeading!!, finishWidth!!),
-                buffer!!
+                buffer!!, stagingDraft.point, stagingDraft.width.toDouble()
             )
         } catch (error: IllegalArgumentException) {
             message(error.message ?: "Invalid course")
@@ -971,8 +984,10 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         updateMapCourse()
         renderAuto()
-        message("Autocross armed in ${auto.dir.name}. Drive through the start gate to record each " +
-            "run; the session stays armed until you tap END SESSION. Times are GPS-derived " +
+        freshFix()?.let { handleAutoGpsEvent(NmeaEvent.Fix(it)) }
+        message("Autocross armed in ${auto.dir.name}. Enter staging or tap STAGE NOW to start " +
+            "recording before your run. The timer starts only at START; the session stays armed " +
+            "until END SESSION. Times are GPS-derived " +
             "estimates, not official timing.")
     }
 
@@ -1038,8 +1053,9 @@ class MainActivity : Activity() {
         autoTimingStartNanos = 0L
         autoTimingFinishUtc = null
         session = log
+        camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
-        log.event("autocross", "$stem recording armed at pre-start gate", event.receivedNanos)
+        log.event("autocross", "$stem recording started before timed run", event.receivedNanos)
         if (!camera.state.connected) {
             log.event("camera", "No camera connected; run logged without video")
         } else {
@@ -1056,6 +1072,17 @@ class MainActivity : Activity() {
         }
         startGnssClockFor(log)
         renderAuto()
+    }
+
+    private fun stageNow() {
+        val engine = autoEngine ?: return
+        if (pendingRunClose != null || session != null) return
+        val fix = freshFix() ?: run { message("Connect GPS before staging a run."); return }
+        val utc = GpsAccelTracker.utcSeconds(fix.utc) ?: return
+        engine.stage(utc, SystemClock.elapsedRealtimeNanos())?.let {
+            openAutoRun(it)
+            session?.fix(fix)
+        }
     }
 
     private fun onAutoEvent(event: AutoEvent) {
@@ -1155,21 +1182,42 @@ class MainActivity : Activity() {
             "setCourse(${course.start.center.latitude},${course.start.center.longitude}," +
                 "${course.start.headingDeg},${course.start.widthMeters}," +
                 "${course.finish.center.latitude},${course.finish.center.longitude}," +
-                "${course.finish.headingDeg},${course.finish.widthMeters},${course.bufferMeters})",
+                "${course.finish.headingDeg},${course.finish.widthMeters},${course.bufferMeters});" +
+                (course.staging?.let {
+                    "setStaging(${it.latitude},${it.longitude},${course.stagingRadiusMeters})"
+                } ?: "setStaging(null,null,0)"),
             null)
     }
 
     private fun startMapPick(target: Int) {
         mapPickTarget = target
-        mapPickLabel.text = "Pan/zoom the map to the ${if (target == 1) "START" else "FINISH"} gate center"
+        mapPickLabel.text = if (target == 3) "Place staging before START" else
+            "${if (target == 1) "START" else "FINISH"}: rotate map to drive UP"
         mapPickRow.visibility = View.VISIBLE
         setupDialog?.dismiss()
-        if (mapReady) map.evaluateJavascript("setPlacement(true)", null)
+        val root = map.parent as LinearLayout
+        if (mapHiddenViews.isEmpty()) for (index in 0 until root.childCount) {
+            val child = root.getChildAt(index)
+            if (child !== map && child !== mapPickRow) {
+                mapHiddenViews += child to child.visibility
+                child.visibility = View.GONE
+            }
+        }
+        if (mapReady) configureMapPick()
+    }
+
+    private fun configureMapPick() {
+        val draft = when (mapPickTarget) { 1 -> startDraft; 2 -> finishDraft; else -> stagingDraft }
+        val point = draft.point
+        map.evaluateJavascript("editGate(${point?.latitude ?: "null"},${point?.longitude ?: "null"}," +
+            "${draft.heading.toDoubleOrNull() ?: 0.0},${draft.width.toDoubleOrNull() ?: 10.0},${mapPickTarget == 3},$mapPickTarget)", null)
     }
 
     private fun cancelMapPick() {
         mapPickTarget = 0
         mapPickRow.visibility = View.GONE
+        mapHiddenViews.forEach { (view, visibility) -> view.visibility = visibility }
+        mapHiddenViews.clear()
         if (mapReady) map.evaluateJavascript("setPlacement(false)", null)
         showAutoSetup()
     }
@@ -1177,23 +1225,27 @@ class MainActivity : Activity() {
     private fun useMapCenter() {
         val target = mapPickTarget
         if (target == 0) return
-        map.evaluateJavascript("mapCenter()") { value ->
-            val point = value?.removeSurrounding("\"")?.split(",")
-                ?.let { parts ->
-                    if (parts.size != 2) null
-                    else runCatching { GeoPoint(parts[0].toDouble(), parts[1].toDouble()) }.getOrNull()
-                }
-            if (point == null) {
-                message("Could not read the map center.")
-            } else {
-                if (target == 1) startDraft.point = point else finishDraft.point = point
+        map.evaluateJavascript("gateSelection()") { value ->
+            val parts = value?.removeSurrounding("\"")?.split(",")
+            val selection = runCatching {
+                require(parts?.size == 4)
+                val draft = when (target) { 1 -> startDraft; 2 -> finishDraft; else -> stagingDraft }
+                draft.point = GeoPoint(parts!![0].toDouble(), parts[1].toDouble())
+                draft.heading = parts[2]
+                draft.width = parts[3]
             }
+            if (selection.isFailure) { message("Could not read the map selection."); return@evaluateJavascript }
+            // The map owns these values now; discard the dismissed dialog's stale fields.
+            setupEdits.clear()
+            bufferEdit = null
             cancelMapPick()
         }
     }
 
     private fun renderAuto() {
         val engine = autoEngine
+        stageButton.visibility = if (engine != null) View.VISIBLE else View.GONE
+        stageButton.isEnabled = engine?.state == AutocrossTiming.State.ARMED && pendingRunClose == null
         if (engine == null) {
             autocrossButton.text = "AUTOCROSS"
             autoStatus.text = lastAutoResult ?: "Autocross: tap AUTOCROSS to arm a session"
@@ -1204,8 +1256,8 @@ class MainActivity : Activity() {
         val phase = when {
             pendingRunClose != null -> "FINALIZING RUN $autoRunIndex"
             else -> when (engine.state) {
-                AutocrossTiming.State.ARMED -> "ARMED | $autoRunsCommitted RUN${if (autoRunsCommitted == 1) "" else "S"}"
-                AutocrossTiming.State.RECORDING_PRE_START -> "RUN $autoRunIndex RECORDING"
+                AutocrossTiming.State.ARMED -> "WAITING FOR STAGING | $autoRunsCommitted RUN${if (autoRunsCommitted == 1) "" else "S"}"
+                AutocrossTiming.State.RECORDING_PRE_START -> "STAGED | RECORDING | TIMER WAITING"
                 AutocrossTiming.State.TIMING -> "RUN $autoRunIndex TIMING"
                 AutocrossTiming.State.RECORDING_POST_FINISH -> "RUN $autoRunIndex FINISHED"
             }
@@ -1216,6 +1268,9 @@ class MainActivity : Activity() {
         } else ""
         val warnings = buildList {
             if (!camera.state.connected) add("no camera")
+            if (engine.state == AutocrossTiming.State.RECORDING_PRE_START && camera.state.connected) {
+                add(if (camera.state.recording) "CAMERA RECORDING" else "CAMERA STARTING")
+            }
             if (cameraArbiter?.failed == true) add("CAMERA FAILED - tap camera status to retry")
             if (autoSummaryError) add("runs.csv write failed")
         }
@@ -1227,6 +1282,91 @@ class MainActivity : Activity() {
     }
 
     // Camera
+
+    private var cameraDiagnosticsDialog: AlertDialog? = null
+    private var cameraDiagnosticsText: TextView? = null
+    private var diagnosticCheckButton: Button? = null
+    private var diagnosticSetButton: Button? = null
+
+    private fun showCameraDiagnostics() {
+        cameraDiagnosticsDialog?.dismiss()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        cameraDiagnosticsText = TextView(this).apply { textSize = 13f }
+        box.addView(cameraDiagnosticsText, LinearLayout.LayoutParams(-1, -2))
+        fun action(title: String, block: () -> Unit): Button {
+            val button = actionButton(title).apply { setOnClickListener { runCommand(block); updateCameraDiagnostics() } }
+            box.addView(button,
+                LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(8) })
+            return button
+        }
+        diagnosticCheckButton = action("CHECK CLOCK NOW") { camera.checkClock() }
+        diagnosticSetButton = action("SET CAMERA TO PHONE TIME") { camera.synchronizeClock() }
+        if (cameraArbiter?.failed == true) action("RETRY CAMERA COMMAND") { cameraArbiter?.retry() }
+        cameraDiagnosticsDialog = AlertDialog.Builder(this)
+            .setTitle("Camera time diagnostics")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("CLOSE", null).show()
+        cameraDiagnosticsDialog?.setOnDismissListener { cameraDiagnosticsText = null }
+        val ticker = object : Runnable {
+            override fun run() {
+                if (cameraDiagnosticsText == null) return
+                updateCameraDiagnostics()
+                box.postDelayed(this, 1000)
+            }
+        }
+        box.postDelayed(ticker, 1000)
+        updateCameraDiagnostics()
+        if (camera.state.connected && !camera.state.busy) runCommand { camera.checkClock() }
+    }
+
+    private fun updateCameraDiagnostics() {
+        val target = cameraDiagnosticsText ?: return
+        val state = camera.state
+        diagnosticCheckButton?.isEnabled = state.connected && !state.busy
+        diagnosticSetButton?.isEnabled = state.connected && !state.busy && !state.recording && session == null && pendingRunClose == null
+        val value = camera.diagnostic
+        target.text = buildString {
+            append("Phone UTC now: ${java.time.Instant.now()}\n")
+            append("Camera: ${if (state.connected) state.name else "not connected"}\n")
+            append("Sync status: ${state.clockStatus}\n")
+            if (state.busy) append("${state.status}…\n")
+            if (value != null) {
+                val age = (SystemClock.elapsedRealtimeNanos() - value.midpointNs) / 1e9
+                append(String.format(Locale.US, "\nLast check: %.1f s ago%s\n", age, if (age > 30) " (STALE)" else ""))
+                append("Camera media clock: ${value.raw} ${value.unit ?: "(unit unverified)"}\n")
+                append("Phone UTC at check: ${java.time.Instant.ofEpochMilli(value.phoneUtcMs.toLong())}\n")
+                value.ratePpm?.let {
+                    append(String.format(Locale.US, "Clock rate vs phone: %+.1f ppm\n", it))
+                }
+                append(String.format(Locale.US, "Read round trip: %.3f ms\n", value.rttMs))
+                value.uncertaintyMs?.let { append(String.format(Locale.US, "Mapping uncertainty: ±%.3f ms\n", it)) }
+            }
+            val history = camera.diagnostics
+            if (history.isNotEmpty()) {
+                append("\nChecks (newest last):\n")
+                for (entry in history.takeLast(8)) {
+                    val age = (SystemClock.elapsedRealtimeNanos() - entry.midpointNs) / 1e9
+                    append(String.format(Locale.US,
+                        "  %5.0f s ago  raw=%d %s rtt=%.0fms%s %s\n",
+                        age, entry.raw, entry.unit ?: "?", entry.rttMs,
+                        entry.ratePpm?.let { String.format(Locale.US, " %+.0fppm", it) } ?: "",
+                        entry.status))
+                }
+            }
+            val reads = camera.optionReads
+            if (reads.isNotEmpty()) {
+                append("\nClock options (raw):\n")
+                for (line in reads.takeLast(10)) append("  $line\n")
+            }
+            append("\nThe camera media clock has its own origin; it is not the camera's displayed date/time. " +
+                "The SDK cannot read back that wall clock. Sending phone time does not verify it. " +
+                "Clock checks are read-only; setting time is available only while idle. " +
+                "Measurements are saved as camera_sync metadata in session CSVs for web alignment.")
+        }
+    }
 
     private fun cameraClicked() {
         val state = camera.state
@@ -1262,6 +1402,7 @@ class MainActivity : Activity() {
             if (state.connected) " | ${state.clockStatus}" else ""
         cameraStatus.setTextColor(if (state.recording) accent else muted)
         session?.event("camera", cameraStatus.text.toString())
+        updateCameraDiagnostics()
         cameraArbiter?.onCameraState(state.busy, state.recording)
         maybeFinalizeRunLog()
     }

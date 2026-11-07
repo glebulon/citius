@@ -22,7 +22,7 @@ import java.util.Locale
 import kotlin.concurrent.thread
 
 /**
- * Compares laps sector-by-sector. Two content sources:
+ * Compares telemetry sector-by-sector. Content sources:
  *
  *  - Imported CSVs: multi-select via SAF, copied into a unique app-private
  *    folder ([AnalysisStore]) so the selection survives restarts; original
@@ -33,6 +33,8 @@ import kotlin.concurrent.thread
  *  - A stored autocross session ([EXTRA_SESSION_NAME] carrying the session
  *    folder name under the sessions root — validated, never a raw path): each
  *    completed run becomes a lap, trimmed at the logged run boundaries.
+ *  - A regular stored session: its unified CSV is read directly as one
+ *    recorded segment, with no claim of timed lap boundaries.
  *
  * Analysis is only recomputed when the user taps REFRESH (or reopens the
  * screen): nothing pops up on its own while driving, and a freshly closed run
@@ -64,6 +66,7 @@ class SectorAnalysisActivity : Activity() {
     private lateinit var addButton: Button
     private lateinit var clearButton: Button
     private lateinit var refreshButton: Button
+    private lateinit var sessionsButton: Button
 
     /** True when a background callback must not touch this activity anymore. */
     private val gone get() = isFinishing || isDestroyed
@@ -84,6 +87,7 @@ class SectorAnalysisActivity : Activity() {
             importDir = AnalysisStore.current(importRoot)
         }
         updateButtons()
+        if (name == null && savedInstanceState == null && showRecordedSessions(quietIfEmpty = true)) return
         refresh()
     }
 
@@ -113,6 +117,12 @@ class SectorAnalysisActivity : Activity() {
         summary.setLineSpacing(0f, 1.1f)
         root.addView(summary, LinearLayout.LayoutParams(-1, -2))
 
+        sessionsButton = actionButton("RECORDED SESSIONS").apply {
+            background = rounded(panel)
+            setOnClickListener { showRecordedSessions() }
+        }
+        root.addView(sessionsButton, LinearLayout.LayoutParams(-1, dp(36)))
+
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         root.addView(buttons, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
         addButton = actionButton("ADD FILES")
@@ -141,9 +151,12 @@ class SectorAnalysisActivity : Activity() {
 
     private fun updateButtons() {
         val sessionMode = sessionDir != null || sessionError != null
-        addButton.visibility = if (sessionMode) View.GONE else View.VISIBLE
+        addButton.text = if (sessionMode) "IMPORT CSV" else "ADD FILES"
         clearButton.visibility = if (sessionMode) View.GONE else View.VISIBLE
-        notes.text = if (sessionMode) {
+        notes.text = if (sessionMode && sessionDir?.let { !SessionStore.info(it).isAutocross } == true) {
+            "Recorded session: ${sessionDir?.name}. The full GPS recording is analyzed as one " +
+                "segment; it has no timed lap boundaries. Times describe recording coverage."
+        } else if (sessionMode) {
             "Each completed autocross run is one lap, trimmed at the logged run " +
                 "boundaries; aborted runs are not analyzed. Analysis recomputes only when " +
                 "you tap REFRESH — nothing pops up while driving; a run appears once its " +
@@ -166,6 +179,31 @@ class SectorAnalysisActivity : Activity() {
         addButton.isEnabled = !value
         clearButton.isEnabled = !value
         refreshButton.isEnabled = !value
+        sessionsButton.isEnabled = !value
+    }
+
+    private fun showRecordedSessions(quietIfEmpty: Boolean = false): Boolean {
+        if (busy) return false
+        val sessions = SessionStore.list(LogFileProvider.sessionsRoot(this))
+            .filter { it.csv != null || it.isAutocross }
+        if (sessions.isEmpty()) {
+            if (!quietIfEmpty) message("No recorded session CSVs yet. Stop logging to finalize a session, then try again.")
+            return false
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Analyze recorded session")
+            .setItems(sessions.map { it.name }.toTypedArray()) { _, index ->
+                sessionDir = sessions[index].dir
+                sessionError = null
+                lastReport = null
+                lastLaps = emptyList()
+                updateButtons()
+                refresh()
+            }
+            .setNeutralButton("IMPORT CSV") { _, _ -> pickFiles() }
+            .setNegativeButton("Cancel", null)
+            .show()
+        return true
     }
 
     // SAF import
@@ -219,7 +257,10 @@ class SectorAnalysisActivity : Activity() {
                 setBusy(false)
                 result.fold(
                     { dir ->
+                        sessionDir = null
+                        sessionError = null
                         importDir = dir
+                        updateButtons()
                         refresh()
                     },
                     { error ->
@@ -280,7 +321,7 @@ class SectorAnalysisActivity : Activity() {
         val session = sessionDir
         if (session == null && importDir == null &&
             AnalysisStore.current(importRoot) == null) {
-            status.text = "Import lap CSVs to compare sectors, or open from a stored autocross session."
+            status.text = "Choose RECORDED SESSIONS to analyze a log, or ADD FILES to import lap CSVs."
             renderResults()
             return
         }
@@ -291,7 +332,7 @@ class SectorAnalysisActivity : Activity() {
             val outcome = runCatching {
                 if (session != null) {
                     @Suppress("USELESS_CAST")
-                    (null as File?) to (SectorTelemetry.readAutocross(session) to emptyList<String>())
+                    (null as File?) to (SectorTelemetry.readSession(session) to emptyList<String>())
                 } else {
                     // Read the latest pointer and files under the store lock so a
                     // concurrent clear or append cannot swap files mid-read; the
@@ -374,10 +415,13 @@ class SectorAnalysisActivity : Activity() {
         val refLabel = report.laps.firstOrNull { it.lapId == report.referenceLapId }?.label
             ?: report.laps.firstOrNull()?.label ?: "--"
         val bestLap = report.laps.firstOrNull { it.durationSeconds == report.bestLapSeconds }
-        summary.text = "Reference: $refLabel  |  Best complete lap: " +
+        val recordedSegment = sessionDir?.let { !SessionStore.info(it).isAutocross } == true
+        summary.text = "Reference: $refLabel  |  " +
+            (if (recordedSegment) "Recorded duration: " else "Best complete lap: ") +
             (bestLap?.let { "${SectorFormat.seconds(it.durationSeconds)} (${it.label})" } ?: "--") +
             "\nTheoretical best: ${SectorFormat.seconds(report.theoreticalBestSeconds)}" +
-            "  |  ${report.laps.size} lap${if (report.laps.size == 1) "" else "s"}" +
+            "  |  ${report.laps.size} " + (if (recordedSegment) "segment" else "lap") +
+            (if (report.laps.size == 1) "" else "s") +
             "  |  ${report.sectors.size} fixed sector${if (report.sectors.size == 1) "" else "s"}"
 
         val bestBySector = report.bests.associateBy { it.sectorIndex }

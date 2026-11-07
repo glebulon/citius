@@ -15,6 +15,39 @@ class AutocrossTimingTest {
 
     private var nanos = 1_000_000_000_000L
 
+    @Test fun stationaryStagingStartsRecordingBeforeAnyStartCrossing() {
+        val engine = AutocrossTiming(course.copy(staging = GeoPoint(0.001, -30.0 / METERS_PER_DEG),
+            stagingRadiusMeters = 5.0))
+        val events = engine.feed(fixSpeed(-30.0, 43000.0, 0.0))
+        assertEquals(listOf(AutoEvent.RecordingStarted::class), events.map { it::class })
+        assertEquals(AutocrossTiming.State.RECORDING_PRE_START, engine.state)
+        nanos += 1_000_000_000L
+        assertTrue(engine.feed(fixSpeed(-30.0, 43001.0, 0.0)).isEmpty())
+        val (run, _) = drive(engine, -25.0, finishX + 10, 43002.0)
+        assertEquals(1, run.filterIsInstance<AutoEvent.TimingStarted>().size)
+        assertEquals(1, run.filterIsInstance<AutoEvent.TimingFinished>().size)
+        assertEquals(0, run.filterIsInstance<AutoEvent.RecordingStarted>().size)
+        assertEquals(AutocrossTiming.State.ARMED, engine.state)
+    }
+
+    @Test fun configuredStagingDoesNotStartRecordingAtTheLatePreStartBuffer() {
+        val engine = AutocrossTiming(course.copy(staging = GeoPoint(0.002, 0.0), stagingRadiusMeters = 5.0))
+        val (events, _) = drive(engine, -10.0, 10.0, 43000.0)
+        assertTrue(events.isEmpty())
+        assertEquals(AutocrossTiming.State.ARMED, engine.state)
+    }
+
+    @Test fun manualStagingIsIdempotentAndTimerStillWaitsForStart() {
+        val engine = AutocrossTiming(course)
+        assertTrue(engine.stage(43000.0, nanos) is AutoEvent.RecordingStarted)
+        assertNull(engine.stage(43000.1, nanos + 1))
+        assertEquals(1, engine.runIndex)
+        val (events, _) = drive(engine, -20.0, finishX + 10, 43001.0)
+        assertEquals(1, events.filterIsInstance<AutoEvent.TimingStarted>().size)
+        assertEquals(1, events.filterIsInstance<AutoEvent.TimingFinished>().size)
+        assertEquals(0, events.filterIsInstance<AutoEvent.RecordingStarted>().size)
+    }
+
     private fun utcString(sec: Double): String {
         // Round to whole milliseconds first so 59.9999 does not render as "60.000".
         val ms = Math.round(((sec % 86400.0) + 86400.0) % 86400.0 * 1000.0) % 86_400_000L
