@@ -5,9 +5,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.os.SystemClock
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 private val SERIAL_PORT = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
@@ -69,18 +67,13 @@ class BluetoothGpsClient(
                 }
                 if (!active) return@Thread
                 onStatus("GPS connected; waiting for valid NMEA RMC fixes")
-                val line = ByteArrayOutputStream(128)
+                val framer = NmeaStreamFramer { sentence ->
+                    onSentence(sentence, SystemClock.elapsedRealtimeNanos())
+                }
                 while (active) {
                     val byte = input.read()
                     if (byte < 0) throw IOException("GPS connection closed")
-                    if (byte == '\n'.code) {
-                        if (line.size() > 0) {
-                            onSentence(line.toString(StandardCharsets.US_ASCII.name()), SystemClock.elapsedRealtimeNanos())
-                            line.reset()
-                        }
-                    } else if (byte != '\r'.code && line.size() < 256) {
-                        line.write(byte)
-                    }
+                    framer.accept(byte)
                 }
             } catch (error: Exception) {
                 if (active) onStatus("GPS error: ${error.message ?: error.javaClass.simpleName}")

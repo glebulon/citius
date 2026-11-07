@@ -9,10 +9,13 @@ import com.arashivision.sdk.camera.api.CameraDevice
 import com.arashivision.sdk.camera.core.callback.BleScanCallback
 import com.arashivision.sdk.camera.core.model.ConnectType
 import com.arashivision.sdk.camera.core.model.FunctionMode
+import com.arashivision.sdk.camera.core.model.option.LocalTime
+import java.util.TimeZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -24,7 +27,8 @@ data class CameraState(
     val busy: Boolean = false,
     val recording: Boolean = false,
     val name: String = "",
-    val status: String = "Not connected"
+    val status: String = "Not connected",
+    val clockStatus: String = "Phone clock not synchronized"
 )
 
 /**
@@ -34,7 +38,7 @@ data class CameraState(
 class InstaCamera(private val app: Application, private val onChanged: (CameraState) -> Unit) {
     /** Receives phone timestamps bracketing each recording SDK call. */
     fun interface TimingSink {
-        fun record(action: String, before: PhoneStamp, after: PhoneStamp, failure: Throwable?)
+        fun record(action: String, before: PhoneStamp, after: PhoneStamp, failure: Throwable?, detail: String)
     }
 
     var timing: TimingSink? = null
@@ -85,15 +89,27 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private suspend fun probeMediaTime(device: CameraDevice, phase: String) {
         try {
             val before = PhoneStamp.now()
-            val mediaTime = device.system.fetchMediaTime().getOrThrow()
+            val mediaTime = withTimeout(1500) { device.system.fetchMediaTime().getOrThrow() }
             val after = PhoneStamp.now()
+            // Some BLE firmware returns zero instead of a usable media clock.
+            // It is not a clock reference and must not produce empty clock rows.
+            if (mediaTime <= 0L) {
+                update { copy(clockStatus = "Phone time sent; camera media clock unavailable") }
+                if (!mediaTimeErrorReported) {
+                    mediaTimeErrorReported = true
+                    timing?.record("media_time", before, after,
+                        IllegalStateException("Camera returned zero; no camera/phone clock mapping established"), "phase=$phase")
+                }
+                return
+            }
             clock?.invoke(before, after, mediaTime, phase)
         } catch (error: Exception) {
             if (!mediaTimeErrorReported) {
                 mediaTimeErrorReported = true
                 val stamp = PhoneStamp.now()
-                timing?.record("media_time", stamp, stamp, error)
+                timing?.record("media_time", stamp, stamp, error, "phase=$phase")
             }
+            if (error is CancellationException && !kotlin.coroutines.coroutineContext.isActive) throw error
         }
     }
 
@@ -167,6 +183,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                         else if (warmed) "Connected"
                         else "Connected (first record may be slower)")
             }
+            if (!working) syncPhoneClock(device, "connect")
+            else update { copy(clockStatus = "Clock unchanged while camera is recording") }
         }
     }
 
@@ -184,6 +202,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             return
         }
         task("Starting video recording", afterAttempt) {
+            // The SDK's BLE-only connect flag does not synchronize the clock.
+            // Refresh while idle, with the run's timing sink installed, before
+            // sending the start command. Never rewrite time during a recording.
+            check(syncPhoneClock(device, "before_recording")) {
+                "Camera phone-time synchronization failed; video start was not sent"
+            }
             val capture = device.capture
             if (capture.functionMode.getValue().getOrNull() != FunctionMode.VIDEO_NORMAL) {
                 capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
@@ -210,7 +234,6 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     fun stopRecording(after: () -> Unit = {}) {
         val device = connectedCamera()
         task("Stopping video recording", after) {
-            probeMediaTimeBurst(device, "stop")
             timed("stopCapture") { device.capture.stopCapture() }
             val working = timed("stop_isWorking") { device.capture.isWorking() }
             update {
@@ -247,6 +270,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         runCatching { camera?.stopScan() }
         runCatching { camera?.release() }
         camera = null
+        mediaTimeErrorReported = false
     }
 
     private fun update(change: CameraState.() -> CameraState) {
@@ -277,10 +301,29 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private suspend fun <T> timed(action: String, call: suspend () -> T): T {
         val before = PhoneStamp.now()
         try {
-            return call().also { timing?.record(action, before, PhoneStamp.now(), null) }
+            return call().also { timing?.record(action, before, PhoneStamp.now(), null, "") }
         } catch (error: Exception) {
-            timing?.record(action, before, PhoneStamp.now(), error)
+            timing?.record(action, before, PhoneStamp.now(), error, "")
             throw error
+        }
+    }
+
+    private suspend fun syncPhoneClock(device: CameraDevice, phase: String): Boolean {
+        val before = PhoneStamp.now()
+        val request = CameraClockRequest.fromPhone(before.epochMs, TimeZone.getDefault().getOffset(before.epochMs))
+        try {
+            withTimeout(5000) {
+                device.system.setLocalTime(LocalTime(request.utcSeconds, request.timeZoneSeconds)).getOrThrow()
+            }
+            timing?.record("setLocalTime", before, PhoneStamp.now(), null, request.logDetail(phase))
+            mediaTimeErrorReported = false
+            update { copy(clockStatus = "Phone time sent (1 s API); frame sync unverified") }
+            return true
+        } catch (error: Exception) {
+            timing?.record("setLocalTime", before, PhoneStamp.now(), error, request.logDetail(phase))
+            update { copy(clockStatus = "Phone clock sync failed: ${describe(error)}") }
+            if (error is CancellationException && !kotlin.coroutines.coroutineContext.isActive) throw error
+            return false
         }
     }
 

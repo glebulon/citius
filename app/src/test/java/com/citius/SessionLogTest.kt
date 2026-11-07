@@ -10,6 +10,19 @@ import org.junit.rules.TemporaryFolder
 class SessionLogTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun logsClockWritePayloadAndBothMonotonicBrackets() {
+        val log = SessionLog.start(tmp.root, emptyMap(), PhoneStamp(1794000772000L, 1000000000L))
+        val request = CameraClockRequest.fromPhone(1794000772089L, -18000000)
+        log.camera("setLocalTime", PhoneStamp(request.phoneUtcMs, 1089000000L),
+            PhoneStamp(1794000772200L, 1200000000L), null, request.logDetail("before_recording"))
+        log.close()
+        val text = log.csvFile.readText()
+        assertTrue(text.contains("utc_seconds=1794000772"))
+        assertTrue(text.contains("before_elapsed_ns=1089000000; after_elapsed_ns=1200000000"))
+        assertTrue(text.contains("frame_sync_verified=false"))
+        assertTrue(text.contains("time_zone_seconds=-18000"))
+    }
+
     @Test
     fun csvQuotesOnlyWhenNeeded() {
         assertEquals("a,1,,\"b,c\",\"say \"\"hi\"\"\"", Csv.row(listOf("a", 1, null, "b,c", "say \"hi\"")))

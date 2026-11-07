@@ -1045,8 +1045,8 @@ class MainActivity : Activity() {
         } else {
             // Install the timing sink before issuing the start command so every
             // camera call is captured against this run's log.
-            val sink = InstaCamera.TimingSink { action, before, after, failure ->
-                log.camera(action, before, after, failure)
+            val sink = InstaCamera.TimingSink { action, before, after, failure, detail ->
+                log.camera(action, before, after, failure, detail)
             }
             runTimingSink = sink
             camera.timing = sink
@@ -1258,7 +1258,8 @@ class MainActivity : Activity() {
             else -> "CONNECT CAMERA"
         }
         val prefix = if (state.connected) "${state.name} | ${if (state.recording) "REC" else "IDLE"} | " else ""
-        cameraStatus.text = "CAMERA / $prefix${state.status}"
+        cameraStatus.text = "CAMERA / $prefix${state.status}" +
+            if (state.connected) " | ${state.clockStatus}" else ""
         cameraStatus.setTextColor(if (state.recording) accent else muted)
         session?.event("camera", cameraStatus.text.toString())
         cameraArbiter?.onCameraState(state.busy, state.recording)
