@@ -9,6 +9,9 @@ import com.arashivision.sdk.camera.api.CameraDevice
 import com.arashivision.sdk.camera.core.callback.BleScanCallback
 import com.arashivision.sdk.camera.core.model.ConnectType
 import com.arashivision.sdk.camera.core.model.FunctionMode
+import com.arashivision.sdk.camera.api.preview.CameraStreamListener
+import com.arashivision.sdk.camera.api.preview.PreviewStreamFrame
+import com.arashivision.sdk.camera.api.preview.PreviewStreamParamsUpdate
 import com.arashivision.sdk.camera.core.model.option.LocalTime
 import java.util.TimeZone
 import kotlinx.coroutines.CoroutineScope
@@ -28,7 +31,9 @@ data class CameraState(
     val recording: Boolean = false,
     val name: String = "",
     val status: String = "Not connected",
-    val clockStatus: String = "Phone clock not synchronized"
+    val clockStatus: String = "Phone clock not synchronized",
+    /** True when commands travel over the camera's WiFi AP instead of BLE. */
+    val wifi: Boolean = false
 )
 
 /**
@@ -67,6 +72,10 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         diagnosticSink?.invoke(value, phase)
     }
     private var diagnosticAnchor: CameraClockDiagnostic? = null
+    private var streamListener: CameraStreamListener? = null
+    /** Frames delivered by the preview stream since it was last started. */
+    var streamFramesSeen = 0
+        private set
     var state = CameraState()
         private set
 
@@ -74,6 +83,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private val main = Handler(Looper.getMainLooper())
     private val found = linkedMapOf<String, BleDeviceCore>()
     private var camera: CameraDevice? = null
+    private var bleCamera: CameraDevice? = null
     private var sdkReady = false
     private var closed = false
     private var lastClockProbeMs = 0L
@@ -186,6 +196,39 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         }
     }
 
+    /**
+     * Over the existing BLE link: ask the camera to enable its WiFi AP, read
+     * back SSID + password, then hand them to [onCredentials] on the main
+     * thread so the caller can join the phone to that network.
+     */
+    fun enableCameraWifi(onCredentials: (ssid: String, pwd: String) -> Unit) {
+        val device = connectedCamera()
+        task("Opening camera WiFi") {
+            runCatching { withTimeout(5_000) { device.system.openCameraWiFi(0).getOrThrow() } }
+            val data = withTimeout(5_000) { device.system.fetchWifiData().getOrThrow() }
+            main.post { onCredentials(data.ssid, data.pwd) }
+        }
+    }
+
+    /**
+     * After the phone has joined the camera AP, move the command channel to a
+     * WiFi-connected device. [networkId] is Android's handle for the joined
+     * network. The BLE device is then disconnected per the SDK guidance.
+     */
+    fun connectOverWiFi(networkHandle: Long) {
+        val ble = connectedCamera()
+        task("Connecting command transport over WiFi") {
+            val wifiDevice = CameraDevice.get(ConnectType.WIFI)
+            wifiDevice.connect(networkHandle, false).getOrThrow()
+            check(wifiDevice.isConnected()) { "Camera did not confirm the WiFi connection" }
+            val working = runCatching { wifiDevice.capture.isWorking() }.getOrDefault(false)
+            bleCamera = ble
+            camera = wifiDevice
+            update { copy(wifi = true, recording = working, status = "Connected (WiFi)") }
+            runCatching { withTimeout(5_000) { ble.disconnect().getOrThrow() } }
+        }
+    }
+
     fun scan(onFinished: (List<BleDeviceCore>) -> Unit) {
         check(!state.connected && !state.busy && !state.scanning) { "Camera is busy" }
         val device = sdkCamera()
@@ -290,6 +333,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             val working = timed("start_isWorking") { capture.isWorking() }
             if (working) {
                 lastClockProbeMs = System.currentTimeMillis()
+                startPreviewForSync(device)
                 probeMediaTimeBurst(device, "start")
             }
             update {
@@ -303,12 +347,54 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     fun stopRecording(after: () -> Unit = {}) {
         val device = connectedCamera()
         task("Stopping video recording", after) {
+            stopPreviewForSync()
             timed("stopCapture") { device.capture.stopCapture() }
             val working = timed("stop_isWorking") { device.capture.isWorking() }
             update {
                 copy(recording = working, status = if (working) "Stop sent; camera still recording" else "Idle")
             }
         }
+    }
+
+    /**
+     * Over WiFi, preview frames each carry the camera's media timestamp — the
+     * same clock family the MP4 trailer uses. Each frame becomes a clock
+     * reference row (phone stamp at arrival, no round trip).
+     */
+    private fun startPreviewForSync(device: CameraDevice) {
+        if (streamListener != null || !state.wifi) return
+        runCatching {
+            device.preview.init(app)
+            val listener = object : CameraStreamListener {
+                override fun onOpening() = Unit
+                override fun onOpened() = Unit
+                override fun onIdle() = Unit
+                override fun onParamsChanged(paramsUpdate: PreviewStreamParamsUpdate) = Unit
+                override fun onStreamDataNotify(streamData: PreviewStreamFrame) {
+                    if (streamData.timestamp <= 0) return
+                    streamFramesSeen++
+                    val stamp = PhoneStamp.now()
+                    clock?.invoke(stamp, stamp, streamData.timestamp, "preview_stream")
+                    if (streamFramesSeen % 60 == 0) {
+                        update { copy(clockStatus = "Stream clock feed: $streamFramesSeen frames") }
+                    }
+                }
+            }
+            device.preview.registerCameraStreamListener(listener)
+            streamListener = listener
+            device.preview.startStream()
+        }.onFailure {
+            streamListener = null
+            val stamp = PhoneStamp.now()
+            timing?.record("preview_stream", stamp, stamp, it, "phase=start")
+        }
+    }
+
+    private fun stopPreviewForSync() {
+        val listener = streamListener ?: return
+        streamListener = null
+        runCatching { camera?.preview?.unregisterCameraStreamListener(listener) }
+        runCatching { camera?.preview?.stopStream() }
     }
 
     fun disconnect() {
@@ -336,9 +422,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         camera?.takeIf { state.connected } ?: error("Connect the camera first")
 
     private fun release() {
+        stopPreviewForSync()
         runCatching { camera?.stopScan() }
         runCatching { camera?.release() }
+        runCatching { bleCamera?.release() }
         camera = null
+        bleCamera = null
         diagnostic = null
         diagnosticAnchor = null
         mediaTimeErrorReported = false

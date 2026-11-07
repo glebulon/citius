@@ -10,8 +10,8 @@ android {
         applicationId = "com.citius"
         minSdk = 28
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 4
+        versionName = "0.4"
     }
 
     compileOptions {

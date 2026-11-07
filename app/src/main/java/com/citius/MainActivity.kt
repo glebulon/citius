@@ -13,7 +13,12 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -515,10 +520,12 @@ class MainActivity : Activity() {
             }
         }
         if (csv.isFile) {
-            // The unified CSV is the single export: it carries every channel
-            // plus the clock references the PC overlay needs to sync video.
-            actions += "Share session (.CSV)" to {
-                shareFiles(listOf(csv), emailOnly = false)
+            // The unified CSV carries every channel plus the clock references
+            // the PC overlay needs to sync video; clock.csv rides along as the
+            // human-readable copy of those probe rows.
+            val files = listOfNotNull(csv, File(dir, "clock.csv").takeIf { it.isFile })
+            actions += "Share session (.CSV + clock.csv)" to {
+                shareFiles(files, emailOnly = false)
             }
         }
         if (info.isAutocross || csv.isFile) {
@@ -1287,6 +1294,8 @@ class MainActivity : Activity() {
     private var cameraDiagnosticsText: TextView? = null
     private var diagnosticCheckButton: Button? = null
     private var diagnosticSetButton: Button? = null
+    private var diagnosticWifiButton: Button? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
 
     private fun showCameraDiagnostics() {
         cameraDiagnosticsDialog?.dismiss()
@@ -1304,6 +1313,7 @@ class MainActivity : Activity() {
         }
         diagnosticCheckButton = action("CHECK CLOCK NOW") { camera.checkClock() }
         diagnosticSetButton = action("SET CAMERA TO PHONE TIME") { camera.synchronizeClock() }
+        diagnosticWifiButton = action("USE WIFI TRANSPORT") { switchCameraToWifi() }
         if (cameraArbiter?.failed == true) action("RETRY CAMERA COMMAND") { cameraArbiter?.retry() }
         cameraDiagnosticsDialog = AlertDialog.Builder(this)
             .setTitle("Camera time diagnostics")
@@ -1327,10 +1337,11 @@ class MainActivity : Activity() {
         val state = camera.state
         diagnosticCheckButton?.isEnabled = state.connected && !state.busy
         diagnosticSetButton?.isEnabled = state.connected && !state.busy && !state.recording && session == null && pendingRunClose == null
+        diagnosticWifiButton?.isEnabled = state.connected && !state.busy && !state.wifi
         val value = camera.diagnostic
         target.text = buildString {
             append("Phone UTC now: ${java.time.Instant.now()}\n")
-            append("Camera: ${if (state.connected) state.name else "not connected"}\n")
+            append("Camera: ${if (state.connected) "${state.name} (${if (state.wifi) "WiFi" else "BLE"})" else "not connected"}\n")
             append("Sync status: ${state.clockStatus}\n")
             if (state.busy) append("${state.status}…\n")
             if (value != null) {
@@ -1368,10 +1379,63 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * BLE bootstrap → camera AP credentials → join the AP (system shows the
+     * one-time approval sheet) → bind our process to that network → SDK WiFi
+     * device takes over the command channel.
+     */
+    private fun switchCameraToWifi() {
+        if (Build.VERSION.SDK_INT < 29) {
+            message("WiFi transport needs Android 10 or newer")
+            return
+        }
+        runCommand {
+            camera.enableCameraWifi { ssid, pwd ->
+                requestCameraNetwork(ssid, pwd)
+            }
+        }
+    }
+
+    private fun requestCameraNetwork(ssid: String, pwd: String) {
+        val specifier = WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
+            if (pwd.isNotEmpty()) setWpa2Passphrase(pwd)
+        }.build()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .setNetworkSpecifier(specifier)
+            .build()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                cm.bindProcessToNetwork(network)
+                runCommand { camera.connectOverWiFi(network.networkHandle) }
+            }
+            override fun onUnavailable() {
+                runOnUiThread { message("Could not join camera WiFi ($ssid)") }
+            }
+            override fun onLost(network: Network) {
+                cm.bindProcessToNetwork(null)
+            }
+        }
+        wifiCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        wifiCallback = callback
+        cm.requestNetwork(request, callback)
+    }
+
+    private fun releaseWifiJoin() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { cm.bindProcessToNetwork(null) }
+        wifiCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        wifiCallback = null
+    }
+
     private fun cameraClicked() {
         val state = camera.state
         when {
-            state.connected -> runCommand { camera.disconnect() }
+            state.connected -> {
+                releaseWifiJoin()
+                runCommand { camera.disconnect() }
+            }
             state.scanning || state.busy -> Unit
             else -> withPermissions(scanPermissions()) {
                 if (bluetoothAdapter() != null) runCommand { camera.scan(::chooseCamera) }
