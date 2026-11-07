@@ -26,6 +26,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.webkit.WebView
@@ -51,6 +52,9 @@ class MainActivity : Activity() {
     private val oxanium by lazy { resources.getFont(R.font.oxanium) }
 
     private lateinit var camera: InstaCamera
+    private var phoneCamera: PhoneCamera? = null
+    private var phoneCamEnabled = false
+    private var pendingPhoneCamPermission = false
     private var gpsClient: GpsClient? = null
     private var obdClient: Elm327Client? = null
     @Volatile private var session: SessionLog? = null
@@ -94,6 +98,8 @@ class MainActivity : Activity() {
 
     private class GateDraft(var point: GeoPoint? = null, var heading: String = "", var width: String = "10")
 
+    private lateinit var mainPage: LinearLayout
+    private lateinit var setupPage: LinearLayout
     private lateinit var map: WebView
     private lateinit var mapPickRow: LinearLayout
     private lateinit var mapPickLabel: TextView
@@ -104,14 +110,18 @@ class MainActivity : Activity() {
     private lateinit var stageButton: Button
     private lateinit var autoStatus: TextView
     private lateinit var logStatus: TextView
+    private lateinit var equipStatus: TextView
     private lateinit var gpsButton: Button
     private lateinit var cameraButton: Button
     private lateinit var obdButton: Button
+    private lateinit var phoneButton: Button
     private lateinit var gpsStatus: TextView
     private lateinit var coordinates: TextView
     private lateinit var gpsRate: TextView
     private lateinit var gpsQuality: TextView
     private lateinit var cameraStatus: TextView
+    private lateinit var phoneStatus: TextView
+    private lateinit var phonePreview: TextureView
     private lateinit var obdStatus: TextView
     private lateinit var obdValues: TextView
 
@@ -126,6 +136,7 @@ class MainActivity : Activity() {
             renderLog()
             if (autoEngine != null) renderAuto()
             if (::camera.isInitialized) updateCameraDiagnostics()
+            renderEquipment()
             handler.postDelayed(this, 1000)
         }
     }
@@ -138,26 +149,65 @@ class MainActivity : Activity() {
             (session ?: pendingRunClose)?.cameraDiagnostic(value, phase)
         }
         camera.events = { line -> (session ?: pendingRunClose)?.event("camera", line) }
+        val phoneCam = PhoneCamera(application, ::renderPhoneCamera)
+        phoneCam.timing = InstaCamera.TimingSink { action, before, after, failure, detail ->
+            (session ?: pendingRunClose)?.camera(action, before, after, failure, detail)
+        }
+        phoneCam.events = { line -> (session ?: pendingRunClose)?.event("phonecam", line) }
+        @Suppress("DEPRECATION")
+        phoneCam.rotation = {
+            if (Build.VERSION.SDK_INT >= 30) display?.rotation ?: android.view.Surface.ROTATION_0
+            else windowManager.defaultDisplay.rotation
+        }
+        phoneCam.attach(phonePreview)
+        phoneCamera = phoneCam
+        if (getSharedPreferences("phonecam", MODE_PRIVATE).getBoolean("enabled", false) &&
+            checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            enablePhoneCam()
+        }
         renderCamera(camera.state)
+        renderPhoneCamera(phoneCam.state)
         renderLog()
         handler.postDelayed(tick, 1000)
     }
 
     private fun buildScreen() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val root = android.widget.FrameLayout(this).apply {
             setBackgroundColor(this@MainActivity.background)
             setPadding(dp(16), dp(10), dp(16), dp(12))
             fitsSystemWindows = true
         }
         setContentView(root)
+        mainPage = buildMainPage()
+        root.addView(mainPage)
+        setupPage = buildSetupPage()
+        setupPage.visibility = View.GONE
+        root.addView(setupPage)
+    }
 
+    private fun showSetup() {
+        mainPage.visibility = View.GONE
+        setupPage.visibility = View.VISIBLE
+    }
+
+    private fun showMain() {
+        setupPage.visibility = View.GONE
+        mainPage.visibility = View.VISIBLE
+    }
+
+    /** Sessions, tracks and race controls — the page seen while driving. */
+    private fun buildMainPage(): LinearLayout {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        root.addView(header, rowHeight(50))
+        page.addView(header, rowHeight(50))
         header.addView(label("Citius", 28, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
+        header.addView(actionButton("SETUP").apply {
+            background = rounded(panel)
+            setOnClickListener { showSetup() }
+        }, LinearLayout.LayoutParams(dp(78), dp(42)).apply { rightMargin = dp(6) })
         exportButton = actionButton("EXPORT / EMAIL").apply {
             background = rounded(panel)
             setOnClickListener { exportClicked() }
@@ -172,7 +222,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        root.addView(statusRow, rowHeight(36))
+        page.addView(statusRow, rowHeight(36))
         logStatus = label("", 11, muted)
         statusRow.addView(logStatus, LinearLayout.LayoutParams(0, -1, 1f))
         sessionsButton = actionButton("SESSIONS").apply {
@@ -194,7 +244,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        root.addView(autoRow, rowHeight(36))
+        page.addView(autoRow, rowHeight(36))
         autoStatus = label("Autocross: tap AUTOCROSS to arm a session", 11, muted)
         autoStatus.setOnClickListener {
             autoSession?.let { showRunResults(it.dir) }
@@ -211,46 +261,10 @@ class MainActivity : Activity() {
         }
         autoRow.addView(stageButton, LinearLayout.LayoutParams(dp(100), dp(30)))
 
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        root.addView(controls, rowHeight(50))
-        gpsButton = actionButton("CONNECT GPS")
-        cameraButton = actionButton("CONNECT CAMERA")
-        obdButton = actionButton("CONNECT OBD")
-        listOf(gpsButton, cameraButton, obdButton).forEachIndexed { index, button ->
-            controls.addView(button, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                if (index > 0) leftMargin = dp(6)
-            })
-        }
-        gpsButton.setOnClickListener {
-            if (gpsClient != null) disconnectGps()
-            else withPermissions(connectPermissions()) { selectPairedDevice(true) }
-        }
-        cameraButton.setOnClickListener { cameraClicked() }
-        obdButton.setOnClickListener {
-            if (obdClient != null) disconnectObd()
-            else withPermissions(connectPermissions()) { selectPairedDevice(false) }
-        }
-
-        val gpsPanel = panelLayout()
-        root.addView(gpsPanel, LinearLayout.LayoutParams(-1, dp(118)).apply { topMargin = dp(4) })
-        gpsStatus = label("GPS / NOT CONNECTED", 12, muted)
-        coordinates = label(" --.------, --.------", 20, cream, true)
-        gpsRate = label("Waiting for valid fixes and GPS timestamps", 12, muted)
-        gpsQuality = label("FIX --  |  SAT --  |  HDOP --  |  REJECTED 0", 11, muted)
-        gpsPanel.addView(gpsStatus, rowHeight(23))
-        gpsPanel.addView(coordinates, rowHeight(32))
-        gpsPanel.addView(gpsRate, rowHeight(23))
-        gpsPanel.addView(gpsQuality, rowHeight(22))
-
-        val cameraPanel = panelLayout()
-        root.addView(cameraPanel, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(8) })
-        cameraStatus = label("", 12, muted)
-        cameraStatus.setOnClickListener { showCameraDiagnostics() }
-        val cameraRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        cameraRow.addView(cameraStatus, LinearLayout.LayoutParams(0, -1, 1f))
-        cameraRow.addView(actionButton("DIAGNOSTICS").apply { setOnClickListener { showCameraDiagnostics() } },
-            LinearLayout.LayoutParams(dp(112), dp(32)))
-        cameraPanel.addView(cameraRow, LinearLayout.LayoutParams(-1, -1))
+        // One-line equipment summary; tap opens the setup page for details.
+        equipStatus = label("", 11, muted)
+        equipStatus.setOnClickListener { showSetup() }
+        page.addView(equipStatus, LinearLayout.LayoutParams(-1, dp(30)))
 
         mapPickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -258,7 +272,7 @@ class MainActivity : Activity() {
             background = rounded(panel)
             visibility = View.GONE
         }
-        root.addView(mapPickRow, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
+        page.addView(mapPickRow, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
         mapPickLabel = label("", 12, cream)
         mapPickRow.addView(mapPickLabel, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(10) })
         val useCenter = actionButton("SAVE")
@@ -282,16 +296,181 @@ class MainActivity : Activity() {
             }
             loadUrl("file:///android_asset/map.html")
         }
-        root.addView(map, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+        page.addView(map, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+        return page
+    }
 
+    /** Equipment connections: GPS source, Insta360, phone camera, OBD adapter. */
+    private fun buildSetupPage(): LinearLayout {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        page.addView(header, rowHeight(50))
+        header.addView(label("Setup", 24, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
+        header.addView(actionButton("DONE").apply { setOnClickListener { showMain() } },
+            LinearLayout.LayoutParams(dp(90), dp(42)))
+
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(ScrollView(this).apply { addView(content) },
+            LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // GPS
+        val gpsPanel = panelLayout()
+        content.addView(gpsPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        val gpsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        gpsStatus = label("GPS / NOT CONNECTED", 12, muted)
+        gpsRow.addView(gpsStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        gpsButton = actionButton("CONNECT GPS")
+        gpsButton.setOnClickListener {
+            if (gpsClient != null) disconnectGps()
+            else withPermissions(connectPermissions()) { selectPairedDevice(true) }
+        }
+        gpsRow.addView(gpsButton, LinearLayout.LayoutParams(dp(128), dp(32)))
+        coordinates = label(" --.------, --.------", 20, cream, true)
+        gpsRate = label("Waiting for valid fixes and GPS timestamps", 12, muted)
+        gpsQuality = label("FIX --  |  SAT --  |  HDOP --  |  REJECTED 0", 11, muted)
+        gpsPanel.addView(gpsRow, rowHeight(40))
+        gpsPanel.addView(coordinates, rowHeight(32))
+        gpsPanel.addView(gpsRate, rowHeight(23))
+        gpsPanel.addView(gpsQuality, rowHeight(22))
+
+        // Insta360 camera
+        val cameraPanel = panelLayout()
+        content.addView(cameraPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        cameraStatus = label("", 12, muted)
+        cameraStatus.setOnClickListener { showCameraDiagnostics() }
+        val cameraRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        cameraRow.addView(cameraStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        cameraButton = actionButton("CONNECT CAMERA")
+        cameraButton.setOnClickListener { cameraClicked() }
+        cameraRow.addView(cameraButton, LinearLayout.LayoutParams(dp(150), dp(32)).apply {
+            rightMargin = dp(6)
+        })
+        cameraRow.addView(actionButton("DIAG").apply { setOnClickListener { showCameraDiagnostics() } },
+            LinearLayout.LayoutParams(dp(64), dp(32)))
+        cameraPanel.addView(cameraRow, rowHeight(40))
+
+        // Phone's built-in camera — records <stem>.mp4 next to each log
+        val phonePanel = panelLayout()
+        content.addView(phonePanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val phoneRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        phoneStatus = label("PHONE CAM / OFF", 12, muted)
+        phoneRow.addView(phoneStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        phoneButton = actionButton("ENABLE")
+        phoneButton.setOnClickListener {
+            if (phoneCamEnabled) disablePhoneCam() else requestPhoneCamPermissions()
+        }
+        phoneRow.addView(phoneButton, LinearLayout.LayoutParams(dp(96), dp(32)))
+        phonePanel.addView(phoneRow, rowHeight(40))
+        phonePreview = TextureView(this)
+        phonePreview.visibility = View.GONE
+        phonePanel.addView(phonePreview, LinearLayout.LayoutParams(-1, dp(170)).apply {
+            topMargin = dp(6)
+        })
+
+        // OBD-II
         val obdPanel = panelLayout()
-        root.addView(obdPanel, LinearLayout.LayoutParams(-1, dp(180)).apply { topMargin = dp(8) })
+        content.addView(obdPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val obdRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         obdStatus = label("OBD-II / NOT CONNECTED", 11, muted)
+        obdRow.addView(obdStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        obdButton = actionButton("CONNECT OBD")
+        obdButton.setOnClickListener {
+            if (obdClient != null) disconnectObd()
+            else withPermissions(connectPermissions()) { selectPairedDevice(false) }
+        }
+        obdRow.addView(obdButton, LinearLayout.LayoutParams(dp(128), dp(32)))
         obdValues = label("No OBD data", 11, cream).apply {
             gravity = Gravity.TOP
         }
-        obdPanel.addView(obdStatus, rowHeight(24))
-        obdPanel.addView(ScrollView(this).apply { addView(obdValues) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        obdPanel.addView(obdRow, rowHeight(40))
+        obdPanel.addView(obdValues, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        return page
+    }
+
+    private fun requestPhoneCamPermissions() {
+        val needed = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isEmpty()) {
+            enablePhoneCam()
+        } else {
+            pendingPhoneCamPermission = true
+            requestPermissions(needed.toTypedArray(), PERMISSION_REQUEST)
+        }
+    }
+
+    private fun enablePhoneCam() {
+        phoneCamEnabled = true
+        getSharedPreferences("phonecam", MODE_PRIVATE).edit().putBoolean("enabled", true).apply()
+        phonePreview.visibility = View.VISIBLE
+        phoneCamera?.enable()
+    }
+
+    private fun disablePhoneCam() {
+        phoneCamEnabled = false
+        getSharedPreferences("phonecam", MODE_PRIVATE).edit().putBoolean("enabled", false).apply()
+        phoneCamera?.disable()
+        phonePreview.visibility = View.GONE
+        renderPhoneCamera(phoneCamera?.state ?: PhoneCameraState())
+    }
+
+    /** Starts phone video into this log's `<stem>.mp4`, if the phone cam is enabled. */
+    private fun startPhoneCapture(log: SessionLog) {
+        val cam = phoneCamera ?: return
+        if (!phoneCamEnabled) return
+        cam.start(log.videoFile)
+    }
+
+    private fun stopPhoneCapture() {
+        if (phoneCamEnabled) phoneCamera?.stop()
+    }
+
+    private fun renderPhoneCamera(state: PhoneCameraState) {
+        if (!::phoneStatus.isInitialized) return
+        phoneStatus.text = "PHONE CAM / ${state.status}"
+        phoneStatus.setTextColor(if (state.recording) accent else muted)
+        phoneButton.text = if (state.enabled) "DISABLE" else "ENABLE"
+        renderEquipment()
+        maybeFinalizeRunLog()
+    }
+
+    /** The main page's one-line equipment summary; details live on the setup page. */
+    private fun renderEquipment() {
+        if (!::equipStatus.isInitialized || !::camera.isInitialized) return
+        val gps = if (gpsClient != null) gpsName.ifEmpty { "GPS" } else "no GPS"
+        val cam = when {
+            camera.state.recording -> "${camera.state.name} REC"
+            camera.state.connected -> camera.state.name
+            else -> "no camera"
+        }
+        val phone = when {
+            phoneCamera?.state?.recording == true -> "phone REC"
+            phoneCamEnabled -> "phone cam ready"
+            else -> null
+        }
+        val obd = if (obdClient != null) "OBD" else "no OBD"
+        equipStatus.text = (listOf(gps, cam, obd) + listOfNotNull(phone)).joinToString("  |  ")
+        equipStatus.setTextColor(
+            if (camera.state.recording || phoneCamera?.state?.recording == true) accent else muted)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (setupPage.visibility == View.VISIBLE) showMain() else super.onBackPressed()
     }
 
     // Logging session
@@ -313,6 +492,7 @@ class MainActivity : Activity() {
         camera.timing = InstaCamera.TimingSink(opened::camera)
         camera.clock = { before, after, mediaTime, phase -> opened.cameraClock(before, after, mediaTime, phase) }
         startGnssClockFor(opened)
+        startPhoneCapture(opened)
         if (camera.state.connected && !camera.state.recording) {
             arbiter().onCameraState(camera.state.busy, camera.state.recording)
             arbiter().want(true)
@@ -349,6 +529,7 @@ class MainActivity : Activity() {
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
             arbiter().want(false) // queued behind any in-flight command
         }
+        stopPhoneCapture()
         maybeFinalizeRunLog()
         renderLog()
     }
@@ -359,7 +540,8 @@ class MainActivity : Activity() {
         "android" to Build.VERSION.RELEASE,
         "gps" to gpsName.ifEmpty { "not connected" },
         "obd" to obdName.ifEmpty { "not connected" },
-        "camera" to camera.state.name.ifEmpty { "not connected" }
+        "camera" to camera.state.name.ifEmpty { "not connected" },
+        "phone_camera" to if (phoneCamEnabled) "phone built-in camera" else "not used"
     )
 
     private fun renderLog() {
@@ -517,8 +699,10 @@ class MainActivity : Activity() {
             info.runFiles.filter { it.name.endsWith(".csv") }.forEach { runCsv ->
                 val stem = runCsv.name.removeSuffix(".csv")
                 val clock = info.clockFiles.firstOrNull { it.name == "$stem-clock.csv" }
-                actions += "Share $stem (.CSV${if (clock != null) " + clock.csv" else ""})" to {
-                    shareFiles(listOfNotNull(runCsv, clock), emailOnly = false)
+                val video = info.videos.firstOrNull { it.name == "$stem.mp4" }
+                actions += "Share $stem (.CSV${if (clock != null) " + clock.csv" else ""}" +
+                    "${if (video != null) " + mp4" else ""})" to {
+                    shareFiles(listOfNotNull(runCsv, clock, video), emailOnly = false)
                 }
             }
         }
@@ -529,6 +713,11 @@ class MainActivity : Activity() {
             val files = listOfNotNull(csv, File(dir, "clock.csv").takeIf { it.isFile })
             actions += "Share session (.CSV + clock.csv)" to {
                 shareFiles(files, emailOnly = false)
+            }
+        }
+        if (info.videos.isNotEmpty()) {
+            actions += "Share phone video (${info.videos.size} .MP4)" to {
+                shareFiles(info.videos, emailOnly = false)
             }
         }
         if (info.auxFiles.isNotEmpty()) {
@@ -1224,6 +1413,7 @@ class MainActivity : Activity() {
         camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
         log.event("autocross", "$stem recording started before timed run", event.receivedNanos)
+        startPhoneCapture(log)
         if (!camera.state.connected) {
             log.event("camera", "No camera connected; run logged without video")
         } else {
@@ -1308,6 +1498,7 @@ class MainActivity : Activity() {
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
             arbiter().want(false)
         }
+        stopPhoneCapture()
         maybeFinalizeRunLog()
     }
 
@@ -1321,6 +1512,7 @@ class MainActivity : Activity() {
         val closing = pendingRunClose ?: return
         if (cameraArbiter?.inFlight == true) return
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) return
+        if (phoneCamera?.state?.let { it.recording || it.busy } == true) return
         pendingRunClose = null
         val sink = runTimingSink
         runTimingSink = null
@@ -1617,6 +1809,7 @@ class MainActivity : Activity() {
         session?.event("camera", cameraStatus.text.toString())
         updateCameraDiagnostics()
         cameraArbiter?.onCameraState(state.busy, state.recording)
+        renderEquipment()
         maybeFinalizeRunLog()
     }
 
@@ -1809,6 +2002,15 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (code != PERMISSION_REQUEST) return
+        if (pendingPhoneCamPermission) {
+            // Camera is required; the microphone is optional (video-only fallback).
+            pendingPhoneCamPermission = false
+            val cameraGranted = permissions.indexOf(Manifest.permission.CAMERA)
+                .takeIf { it >= 0 }?.let { results[it] == PackageManager.PERMISSION_GRANTED } ?: true
+            if (cameraGranted) enablePhoneCam()
+            else message("Phone camera recording needs the Camera permission.")
+            return
+        }
         val action = pendingPermissionAction
         pendingPermissionAction = null
         if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) action?.invoke()
@@ -1883,6 +2085,7 @@ class MainActivity : Activity() {
         // Best effort only: close() cancels the camera coroutine scope, so a
         // camera that was recording may keep recording.
         camera.close()
+        phoneCamera?.close()
         disconnectGps()
         disconnectObd()
         map.destroy()

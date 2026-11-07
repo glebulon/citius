@@ -82,6 +82,8 @@ class SessionLog private constructor(
 ) : Closeable {
     val fitFile: File = File(dir, "$stem.fit")
     val csvFile: File = File(dir, "$stem.csv")
+    /** Phone-camera video for this log (`run-NNN.mp4` inside an autocross session). */
+    val videoFile: File = File(dir, "$stem.mp4")
 
     private enum class Table(val file: String, val header: String) {
         NMEA("nmea.csv", "elapsed_ns,phone_utc_ms,sentence"),

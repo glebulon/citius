@@ -29,6 +29,8 @@ object SessionStore {
          * the diagnostic detail behind the unified CSV.
          */
         val auxFiles: List<File> = emptyList(),
+        /** Phone-camera videos: `<session>.mp4` or per-run `run-NNN.mp4`. */
+        val videos: List<File> = emptyList(),
         /** User-assigned session name from the metadata `name=` key, if set. */
         val title: String? = null
     ) {
@@ -37,8 +39,8 @@ object SessionStore {
         /** True once the session produced a shareable .fit or .csv file. */
         val hasData get() = fit != null || csv != null || runFiles.isNotEmpty() || runs != null
 
-        /** Finalized .fit/.csv files a share sheet or email client can attach. */
-        val shareable get() = (listOfNotNull(fit, csv) + runFiles + clockFiles + listOfNotNull(runs)).filter { it.isFile }
+        /** Finalized .fit/.csv/.mp4 files a share sheet or email client can attach. */
+        val shareable get() = (listOfNotNull(fit, csv) + runFiles + clockFiles + listOfNotNull(runs) + videos).filter { it.isFile }
 
         /** True for an autocross session folder (flat run files, no legacy stem files). */
         val isAutocross get() = course != null || runFiles.isNotEmpty() || runs != null
@@ -72,6 +74,7 @@ object SessionStore {
             auxFiles = children.filter {
                 it.name.matches(AUX_FILE) || it.name.endsWith(".txt") || it.name.endsWith(".log")
             }.sortedBy { it.name },
+            videos = children.filter { it.name.endsWith(".mp4") }.sortedBy { it.name },
             title = readTitle(dir, csv, isAutocross)
         )
     }
