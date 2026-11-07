@@ -136,19 +136,28 @@ object SectorTelemetry {
         return laps.map { it.copy(warnings = (it.warnings + notes).distinct()) }
     }
 
-    /** Only committed completed runs; pre/post-roll is removed using GPS UTC. */
+    /**
+     * Completed runs are trimmed to the timed gate crossings; aborted/stopped
+     * runs still hold real telemetry, so they are analyzed as whole recorded
+     * segments rather than hidden. Pre/post-roll is removed using GPS UTC.
+     */
     fun readAutocross(dir: File): List<TelemetryLap> {
         val laps = mutableListOf<TelemetryLap>()
+        val invalid = File(dir, "invalid.txt").takeIf { it.isFile }
+            ?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
         for (record in AutocrossSession.load(dir).runRecords()) {
-            if (record.status != "completed" || record.durationSeconds == null) continue
+            if (record.stem in invalid) continue
             require(record.stem.matches(Regex("""run-\d{3,}"""))) { "Invalid run filename" }
             val file = File(dir, "${record.stem}.csv")
             if (!file.isFile) continue
-            val start = record.timingStartUtcSec ?: continue
-            val finish = record.timingFinishUtcSec ?: continue
-            require(start.isFinite() && finish.isFinite() && finish > start) { "Invalid timing in ${record.stem}" }
+            val start = record.timingStartUtcSec
+            val finish = record.timingFinishUtcSec
+            val timed = record.status == "completed" && record.durationSeconds != null &&
+                start != null && finish != null && start.isFinite() && finish.isFinite() && finish > start
+            val label = "Run ${record.index}" + if (timed) "" else " (${record.status})"
             laps += file.bufferedReader().use {
-                readNative(it, "${dir.name}:${record.stem}", "Run ${record.index}", start, finish)
+                readNative(it, "${dir.name}:${record.stem}", label,
+                    if (timed) start else null, if (timed) finish else null)
             }
         }
         return laps

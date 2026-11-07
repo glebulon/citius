@@ -66,14 +66,15 @@ class SessionLogTest {
         assertEquals(Csv.row(listOf(7_000_000_000L, 1_002_000L, "0C", field.label, 1726.0, field.unit, "42.0")),
             lines("obd.csv")[1])
         assertEquals("startCapture,8000000000,1003000,8002500000,1003002,2.500,ok,", lines("camera.csv")[1])
-        assertEquals(listOf("elapsed_ns,phone_utc_ms,source,message", "7500000000,1002500,gps,connected"),
-            lines("events.csv"))
+        val eventLines = lines("events.log")
+        assertEquals("# elapsed_s iso_utc source message", eventLines[0])
+        assertTrue(eventLines[1].endsWith(" gps: connected"))
 
         // Verify unified CSV and FIT files are also written for the session
         assertTrue(log.csvFile.isFile)
         val unified = log.csvFile.readLines()
         assertEquals(SessionLog.UNIFIED_CSV_HEADER, unified[0])
-        assertEquals(4, unified.size) // header + gps + obd + camera
+        assertEquals(4, unified.size) // header + gps + obd + camera; log lines stay out of the CSV
         assertTrue(unified[1].contains(",gps,123519.10,42.5,-71.25,,36.0,"))
         assertTrue(unified[2].contains(",obd,,,,,,,,,0C,${field.label},1726.0,${field.unit},42.0,,,"))
         assertTrue(unified[3].contains(",camera,,,,,,,,,,,,,,startCapture,ok,"))

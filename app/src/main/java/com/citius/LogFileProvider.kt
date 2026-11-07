@@ -42,7 +42,7 @@ class LogFileProvider : ContentProvider() {
         return when {
             name.endsWith(".csv") -> "text/csv"
             name.endsWith(".fit") -> "application/octet-stream"
-            name.endsWith(".txt") -> "text/plain"
+            name.endsWith(".txt") || name.endsWith(".log") -> "text/plain"
             else -> "application/octet-stream"
         }
     }

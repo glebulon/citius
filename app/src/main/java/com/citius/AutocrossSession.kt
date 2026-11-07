@@ -123,22 +123,7 @@ class AutocrossSession private constructor(val dir: File) {
             while (dir.exists()) dir = File(root, "$base-${suffix++}")
             check(dir.mkdirs()) { "Cannot create $dir" }
             File(dir, RUNS_CSV).writeText(RunRecord.HEADER + "\n")
-            File(dir, COURSE_FILE).writeText(buildString {
-                append("format=autocross-session\n")
-                append("start_lat=${course.start.center.latitude}\n")
-                append("start_lon=${course.start.center.longitude}\n")
-                append("start_heading_deg=${course.start.headingDeg}\n")
-                append("start_width_m=${course.start.widthMeters}\n")
-                append("finish_lat=${course.finish.center.latitude}\n")
-                append("finish_lon=${course.finish.center.longitude}\n")
-                append("finish_heading_deg=${course.finish.headingDeg}\n")
-                append("finish_width_m=${course.finish.widthMeters}\n")
-                append("buffer_m=${course.bufferMeters}\n")
-                course.staging?.let {
-                    append("staging_lat=${it.latitude}\n")
-                    append("staging_lon=${it.longitude}\n")
-                }
-                append("staging_radius_m=${course.stagingRadiusMeters}\n")
+            File(dir, COURSE_FILE).writeText(courseText(course) + buildString {
                 append("start_utc=${Instant.ofEpochMilli(now.epochMs)}\n")
                 append("start_epoch_ms=${now.epochMs}\n")
                 append("start_elapsed_ns=${now.elapsedNs}\n")
@@ -149,15 +134,37 @@ class AutocrossSession private constructor(val dir: File) {
 
         fun load(dir: File) = AutocrossSession(dir)
 
-        /** Reads a saved [Course] from a session's `course.txt`, or null. */
-        fun loadCourse(dir: File): Course? {
-            val file = File(dir, COURSE_FILE)
-            if (!file.isFile) return null
-            val values = file.readLines()
-                .mapNotNull { line ->
-                    val eq = line.indexOf('=')
-                    if (eq <= 0) null else line.substring(0, eq) to line.substring(eq + 1)
-                }.toMap()
+        /** The `key=value` course block shared by `course.txt` and named track files. */
+        fun courseText(course: Course): String = buildString {
+            append("format=autocross-session\n")
+            append("start_lat=${course.start.center.latitude}\n")
+            append("start_lon=${course.start.center.longitude}\n")
+            append("start_heading_deg=${course.start.headingDeg}\n")
+            append("start_width_m=${course.start.widthMeters}\n")
+            append("finish_lat=${course.finish.center.latitude}\n")
+            append("finish_lon=${course.finish.center.longitude}\n")
+            append("finish_heading_deg=${course.finish.headingDeg}\n")
+            append("finish_width_m=${course.finish.widthMeters}\n")
+            append("buffer_m=${course.bufferMeters}\n")
+            course.staging?.let {
+                append("staging_lat=${it.latitude}\n")
+                append("staging_lon=${it.longitude}\n")
+            }
+            append("staging_radius_m=${course.stagingRadiusMeters}\n")
+            course.sectors.forEachIndexed { i, g ->
+                append("sector_${i}_lat=${g.center.latitude}\n")
+                append("sector_${i}_lon=${g.center.longitude}\n")
+                append("sector_${i}_heading_deg=${g.headingDeg}\n")
+                append("sector_${i}_width_m=${g.widthMeters}\n")
+            }
+        }
+
+        /** Parses the `key=value` course format; null on any missing/invalid field. */
+        fun parseCourse(lines: List<String>): Course? {
+            val values = lines.mapNotNull { line ->
+                val eq = line.indexOf('=')
+                if (eq <= 0) null else line.substring(0, eq) to line.substring(eq + 1)
+            }.toMap()
             fun d(key: String) = values[key]?.toDoubleOrNull()
             return try {
                 Course(
@@ -167,11 +174,24 @@ class AutocrossSession private constructor(val dir: File) {
                         d("finish_heading_deg")!!, d("finish_width_m")!!),
                     d("buffer_m") ?: 3.048,
                     d("staging_lat")?.let { lat -> GeoPoint(lat, d("staging_lon")!!) },
-                    d("staging_radius_m") ?: 10.0
+                    d("staging_radius_m") ?: 10.0,
+                    generateSequence(0) { it + 1 }.map { i ->
+                        val lat = d("sector_${i}_lat") ?: return@map null
+                        val lon = d("sector_${i}_lon") ?: return@map null
+                        TimingLine(GeoPoint(lat, lon),
+                            d("sector_${i}_heading_deg") ?: 0.0,
+                            d("sector_${i}_width_m") ?: 30.0)
+                    }.takeWhile { it != null }.map { it!! }.toList()
                 )
             } catch (e: Exception) {
                 null
             }
+        }
+
+        /** Reads a saved [Course] from a session's `course.txt`, or null. */
+        fun loadCourse(dir: File): Course? {
+            val file = File(dir, COURSE_FILE)
+            return if (file.isFile) parseCourse(file.readLines()) else null
         }
     }
 }

@@ -90,7 +90,7 @@ class SessionLog private constructor(
         CAMERA("camera.csv",
             "action,before_elapsed_ns,before_utc_ms,after_elapsed_ns,after_utc_ms,call_ms,outcome,detail"),
         CLOCK("clock.csv", "kind,before_elapsed_ns,after_elapsed_ns,value,rtt_ms,uncertainty_ms,detail"),
-        EVENTS("events.csv", "elapsed_ns,phone_utc_ms,source,message")
+        EVENTS("events.log", "# elapsed_s iso_utc source message")
     }
 
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "session-log").apply { isDaemon = true } }
@@ -289,8 +289,16 @@ class SessionLog private constructor(
         }
     }
 
-    fun event(source: String, message: String, elapsedNs: Long = SystemClock.elapsedRealtimeNanos()) =
-        append(Table.EVENTS, Csv.row(listOf(elapsedNs, utcMs(elapsedNs), source, message)))
+    /**
+     * One line of the human-readable session log: everything that is not
+     * telemetry data (GPS/NMEA status, camera transitions, autocross events,
+     * OBD status) lands here so the unified CSV stays datapoints-only.
+     */
+    fun event(source: String, message: String, elapsedNs: Long = SystemClock.elapsedRealtimeNanos()) {
+        val relS = (elapsedNs - start.elapsedNs) / 1e9
+        append(Table.EVENTS, String.format(Locale.US, "%.3f %s %s: %s",
+            relS, Instant.ofEpochMilli(utcMs(elapsedNs)), source, message))
+    }
 
     private fun append(table: Table, lines: String) = enqueue { write(table, lines) }
 

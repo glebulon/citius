@@ -20,13 +20,25 @@ object SessionStore {
         /** Per-run `run-NNN.fit` / `run-NNN.csv` files of an autocross session. */
         val runFiles: List<File> = emptyList(),
         /** `course.txt` marker of an autocross session, present even with zero runs. */
-        val course: File? = null
+        val course: File? = null,
+        /** `run-NNN-clock.csv` / `clock.csv` clock-reference logs the overlay needs for alignment. */
+        val clockFiles: List<File> = emptyList(),
+        /**
+         * Auxiliary per-run/session logs (`run-NNN-events.csv`, `camera.csv`,
+         * `nmea.csv`, `gps.csv`, `obd.csv`) and `.txt` metadata —
+         * the diagnostic detail behind the unified CSV.
+         */
+        val auxFiles: List<File> = emptyList(),
+        /** User-assigned session name from the metadata `name=` key, if set. */
+        val title: String? = null
     ) {
+        val displayName get() = title?.let { "$it ($name)" } ?: name
+
         /** True once the session produced a shareable .fit or .csv file. */
         val hasData get() = fit != null || csv != null || runFiles.isNotEmpty() || runs != null
 
         /** Finalized .fit/.csv files a share sheet or email client can attach. */
-        val shareable get() = (listOfNotNull(fit, csv) + runFiles + listOfNotNull(runs)).filter { it.isFile }
+        val shareable get() = (listOfNotNull(fit, csv) + runFiles + clockFiles + listOfNotNull(runs)).filter { it.isFile }
 
         /** True for an autocross session folder (flat run files, no legacy stem files). */
         val isAutocross get() = course != null || runFiles.isNotEmpty() || runs != null
@@ -41,20 +53,41 @@ object SessionStore {
 
     fun info(dir: File): Info {
         val children = dir.listFiles { f -> f.isFile } ?: emptyArray()
+        val csv = children.firstOrNull { it.name == "${dir.name}.csv" }
+        val runs = children.firstOrNull { it.name == AutocrossSession.RUNS_CSV }
+        val runFiles = children.filter { it.name.matches(RUN_FILE) }
+        val course = children.firstOrNull { it.name == AutocrossSession.COURSE_FILE }
+        val isAutocross = course != null || runFiles.isNotEmpty() || runs != null
         return Info(
             dir = dir,
             name = dir.name,
             fit = children.firstOrNull { it.name == "${dir.name}.fit" },
-            csv = children.firstOrNull { it.name == "${dir.name}.csv" },
+            csv = csv,
             sizeBytes = children.sumOf { it.length() },
             fileCount = children.size,
-            runs = children.firstOrNull { it.name == AutocrossSession.RUNS_CSV },
-            runFiles = children.filter { it.name.matches(RUN_FILE) }.sortedBy { it.name },
-            course = children.firstOrNull { it.name == AutocrossSession.COURSE_FILE }
+            runs = runs,
+            runFiles = runFiles.sortedBy { it.name },
+            course = course,
+            clockFiles = children.filter { it.name.matches(CLOCK_FILE) }.sortedBy { it.name },
+            auxFiles = children.filter {
+                it.name.matches(AUX_FILE) || it.name.endsWith(".txt") || it.name.endsWith(".log")
+            }.sortedBy { it.name },
+            title = readTitle(dir, csv, isAutocross)
         )
     }
 
+    /** `name=` key from `course.txt` (autocross) or `<stem>.txt` (manual session). */
+    private fun readTitle(dir: File, csv: File?, autocross: Boolean): String? {
+        val file = if (autocross) File(dir, AutocrossSession.COURSE_FILE)
+            else csv?.let { File(dir, it.nameWithoutExtension + ".txt") }
+        return file?.takeIf { it.isFile }?.readLines()
+            ?.firstOrNull { it.startsWith("name=") }
+            ?.substringAfter('=')?.takeIf { it.isNotBlank() }
+    }
+
     private val RUN_FILE = Regex("""run-\d{3,}\.(fit|csv)""")
+    private val CLOCK_FILE = Regex("""(run-\d{3,}-)?clock\.csv""")
+    private val AUX_FILE = Regex("""(run-\d{3,}-)?(camera|gps|obd|nmea)\.csv""")
 
     /** Deletes a session folder, but only if it is directly inside [root]. */
     fun delete(root: File, dir: File): Boolean {

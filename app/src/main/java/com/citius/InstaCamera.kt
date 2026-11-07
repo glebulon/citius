@@ -54,6 +54,15 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      */
     var clock: ((before: PhoneStamp, after: PhoneStamp, mediaTime: Long, phase: String) -> Unit)? = null
     var diagnosticSink: ((CameraClockDiagnostic, String) -> Unit)? = null
+    /**
+     * Receives human-readable camera event lines (state transitions, command
+     * outcomes, raw option reads) for the session event log — everything the
+     * status/diagnostics UI shows, persisted so it can be exported.
+     */
+    var events: ((String) -> Unit)? = null
+    private var lastEventSignature: String? = null
+
+    private fun event(line: String) = events?.invoke(line)
     var diagnostic: CameraClockDiagnostic? = null
         private set
     /** Recent clock checks, oldest first, for the diagnostics dialog. */
@@ -64,6 +73,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private fun noteOptionRead(line: String) {
         optionReads.addLast(line)
         while (optionReads.size > 20) optionReads.removeFirst()
+        event("option $line")
     }
 
     private fun noteDiagnostic(value: CameraClockDiagnostic, phase: String) {
@@ -88,6 +98,13 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private var closed = false
     private var lastClockProbeMs = 0L
     private var mediaTimeErrorReported = false
+    /**
+     * False once a probe returned the unsupported (zero) media clock; stops
+     * periodic `fetchMediaTime` traffic during recording — BLE firmware that
+     * always answers 0 gets no clock feed anyway, and every read is a command
+     * sent to a camera that is mid-capture. Re-enabled by [syncPhoneClock].
+     */
+    private var mediaClockSupported = true
 
     init {
         scope.launch {
@@ -106,7 +123,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 }
                 // While recording, probe the camera media clock every ~10 s so
                 // the overlay can map video frames onto the phone clock.
-                if (working == true && System.currentTimeMillis() - lastClockProbeMs >= 10_000) {
+                if (working == true && mediaClockSupported &&
+                    System.currentTimeMillis() - lastClockProbeMs >= 10_000) {
                     lastClockProbeMs = System.currentTimeMillis()
                     probeMediaTime(device, "recording")
                 }
@@ -125,6 +143,10 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             if (mediaTime <= 0L) {
                 diagnostic = null
                 diagnosticAnchor = null
+                if (mediaClockSupported) {
+                    mediaClockSupported = false
+                    event("media clock unsupported (returned $mediaTime); periodic probes disabled")
+                }
                 noteDiagnostic(CameraClockDiagnostic.measure(before, after, mediaTime, null), phase)
                 update { copy(clockStatus = "Phone time sent; camera media clock unavailable") }
                 if (!mediaTimeErrorReported) {
@@ -157,7 +179,10 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     }
 
     private suspend fun probeMediaTimeBurst(device: CameraDevice, phase: String) {
-        repeat(5) { probeMediaTime(device, phase) }
+        repeat(5) {
+            if (!mediaClockSupported) return
+            probeMediaTime(device, phase)
+        }
     }
 
     /** Read-only: checking the clocks never changes the camera time. */
@@ -167,6 +192,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             repeat(3) { index ->
                 probeMediaTime(device, "diagnostic")
                 if (index < 2) delay(200)
+            }
+            if (state.recording) {
+                // Raw option fetches during a capture correlated with the camera
+                // ending the current file; keep them an idle-only diagnostic.
+                noteOptionRead("raw option reads skipped while recording")
+                return@task
             }
             // Raw reads of every clock-related option the SDK exposes. MEDIA_TIME
             // answers 0 while idle because the media pipeline is not running;
@@ -330,6 +361,9 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             } finally {
                 main.post(onStarted)
             }
+            // The camera takes a moment to enter recording; an immediate
+            // read-back reports a stale "idle" and marks a good start failed.
+            delay(750)
             val working = timed("start_isWorking") { capture.isWorking() }
             if (working) {
                 lastClockProbeMs = System.currentTimeMillis()
@@ -438,6 +472,14 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             if (!closed) {
                 state = state.change()
                 onChanged(state)
+                val signature = "${state.connected}|${state.recording}|${state.wifi}|" +
+                    "${state.name}|${state.status}|${state.clockStatus}"
+                if (signature != lastEventSignature) {
+                    lastEventSignature = signature
+                    event("connected=${state.connected} rec=${state.recording} " +
+                        "wifi=${state.wifi} name=${state.name.ifEmpty { "-" }} " +
+                        "status=\"${state.status}\" clock=\"${state.clockStatus}\"")
+                }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) apply() else main.post(apply)
@@ -479,6 +521,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             }
             timing?.record("setLocalTime", before, PhoneStamp.now(), null, request.logDetail(phase))
             mediaTimeErrorReported = false
+            mediaClockSupported = true
             update { copy(clockStatus = "Phone time sent (1 s API); frame sync unverified") }
             return true
         } catch (error: Exception) {

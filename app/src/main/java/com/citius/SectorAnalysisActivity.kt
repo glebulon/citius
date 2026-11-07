@@ -57,12 +57,20 @@ class SectorAnalysisActivity : Activity() {
     private var busy = false
     private var lastReport: SectorReport? = null
     private var lastLaps: List<TelemetryLap> = emptyList()
+    private var preferredRefId: String? = null
+    private var mode = Mode.SECTORS
+
+    private enum class Mode(val label: String) {
+        SECTORS("sectors"), SUMMARY("summary"), SPLITS("splits"), CHANNELS("channels");
+        val next get() = values()[(ordinal + 1) % values().size]
+    }
 
     private lateinit var summary: TextView
     private lateinit var notes: TextView
     private lateinit var warnings: TextView
     private lateinit var status: TextView
     private lateinit var tableBox: LinearLayout
+    private lateinit var mapView: TrackMapView
     private lateinit var addButton: Button
     private lateinit var clearButton: Button
     private lateinit var refreshButton: Button
@@ -135,8 +143,20 @@ class SectorAnalysisActivity : Activity() {
         buttons.addView(clearButton, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(6) })
         buttons.addView(refreshButton, LinearLayout.LayoutParams(0, dp(32), 1f))
 
+        val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(tools, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
+        val modeButton = actionButton("VIEW: $mode").apply { background = rounded(panel) }
+        modeButton.setOnClickListener { mode = mode.next; modeButton.text = "VIEW: $mode"; renderResults() }
+        val refButton = actionButton("REFERENCE LAP").apply { background = rounded(panel) }
+        refButton.setOnClickListener { pickReferenceLap() }
+        tools.addView(modeButton, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(6) })
+        tools.addView(refButton, LinearLayout.LayoutParams(0, dp(32), 1f))
+
         notes = label("", 10, muted)
         root.addView(notes, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+        mapView = TrackMapView(this).apply { background = rounded(panel) }
+        root.addView(mapView, LinearLayout.LayoutParams(-1, dp(200)).apply { topMargin = dp(6) })
 
         tableBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         // Vertical scroll for many sectors inside horizontal scroll for many laps.
@@ -192,9 +212,10 @@ class SectorAnalysisActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Analyze recorded session")
-            .setItems(sessions.map { it.name }.toTypedArray()) { _, index ->
+            .setItems(sessions.map { it.displayName }.toTypedArray()) { _, index ->
                 sessionDir = sessions[index].dir
                 sessionError = null
+                preferredRefId = null
                 lastReport = null
                 lastLaps = emptyList()
                 updateButtons()
@@ -366,7 +387,11 @@ class SectorAnalysisActivity : Activity() {
                     }
                 }
             }
-            val report = outcome.mapCatching { (_, payload) -> SectorAnalysis.analyze(payload.first) }
+            val report = outcome.mapCatching { (_, payload) ->
+                SectorAnalysis.analyze(payload.first, preferredRefId,
+                    session?.let { AutocrossSession.loadCourse(it) }?.sectors)
+                    .also { r -> session?.let { persistSectors(it, r) } }
+            }
             runOnUiThread {
                 if (gen != generation || gone) return@runOnUiThread
                 setBusy(false)
@@ -401,6 +426,44 @@ class SectorAnalysisActivity : Activity() {
         }
     }
 
+    /**
+     * Learn sectors into the track: when a session's course has no stored
+     * split gates and auto-detection produced them, write the gates back to
+     * the session's course.txt and the matching saved track so every future
+     * session on this track gets the same sectors.
+     */
+    private fun persistSectors(dir: File, report: SectorReport) {
+        if (report.generatedGates.isEmpty()) return
+        val course = AutocrossSession.loadCourse(dir) ?: return
+        if (course.sectors.isNotEmpty()) return
+        val sectorLines = AutocrossSession.courseText(course.copy(sectors = report.generatedGates))
+            .lines().filter { it.startsWith("sector_") }
+        File(dir, AutocrossSession.COURSE_FILE).appendText(sectorLines.joinToString("\n") + "\n")
+        TrackStore.list(filesDir).firstOrNull { t ->
+            t.course.sectors.isEmpty() &&
+                SectorAnalysis.meters(t.course.start.center, course.start.center) < 30 &&
+                SectorAnalysis.meters(t.course.finish.center, course.finish.center) < 30
+        }?.let { track ->
+            track.file.writeText(
+                AutocrossSession.courseText(track.course.copy(sectors = report.generatedGates)))
+        }
+    }
+
+    /** RaceChrono-style: choose which lap defines sector gates and best-lap deltas. */
+    private fun pickReferenceLap() {
+        if (busy || lastLaps.isEmpty()) { message("Load a session first."); return }
+        AlertDialog.Builder(this)
+            .setTitle("Reference lap")
+            .setItems(lastLaps.map {
+                it.label + if (it.id == lastReport?.referenceLapId) " (current)" else ""
+            }.toTypedArray()) { _, index ->
+                preferredRefId = lastLaps[index].id
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     // Rendering
 
     private fun renderResults(extraWarnings: List<String> = emptyList()) {
@@ -410,8 +473,10 @@ class SectorAnalysisActivity : Activity() {
             warnings.text = extraWarnings.takeIf { it.isNotEmpty() }
                 ?.let { "Warnings:\n" + it.joinToString("\n") } ?: ""
             summary.text = ""
+            mapView.setLaps(emptyList())
             return
         }
+        mapView.setLaps(lastLaps)
         val refLabel = report.laps.firstOrNull { it.lapId == report.referenceLapId }?.label
             ?: report.laps.firstOrNull()?.label ?: "--"
         val bestLap = report.laps.firstOrNull { it.durationSeconds == report.bestLapSeconds }
@@ -422,12 +487,20 @@ class SectorAnalysisActivity : Activity() {
             "\nTheoretical best: ${SectorFormat.seconds(report.theoreticalBestSeconds)}" +
             "  |  ${report.laps.size} " + (if (recordedSegment) "segment" else "lap") +
             (if (report.laps.size == 1) "" else "s") +
-            "  |  ${report.sectors.size} fixed sector${if (report.sectors.size == 1) "" else "s"}"
+            "  |  ${report.sectors.size} fixed sector${if (report.sectors.size == 1) "" else "s"}" +
+            lastLaps.mapIndexed { index, lap -> lapStats(index + 1, lap) }.joinToString("")
 
-        val bestBySector = report.bests.associateBy { it.sectorIndex }
-        tableBox.addView(headerRow(report, bestLap))
-        for (sector in report.sectors) {
-            tableBox.addView(sectorRow(sector, report.laps, bestBySector[sector.index]))
+        when (mode) {
+            Mode.SECTORS -> {
+                val bestBySector = report.bests.associateBy { it.sectorIndex }
+                tableBox.addView(headerRow(report, bestLap))
+                for (sector in report.sectors) {
+                    tableBox.addView(sectorRow(sector, report.laps, bestBySector[sector.index]))
+                }
+            }
+            Mode.SUMMARY -> summaryRows(report, bestLap)
+            Mode.SPLITS -> splitRows(report, bestLap)
+            Mode.CHANNELS -> channelRows()
         }
 
         val allWarnings = buildList {
@@ -447,6 +520,20 @@ class SectorAnalysisActivity : Activity() {
                 append(allWarnings.joinToString("\n"))
             }
         }
+    }
+
+    /** Per-lap headline stats: top speed, average, peak |G|, distance. */
+    private fun lapStats(number: Int, lap: TelemetryLap): String {
+        val top = lap.samples.mapNotNull { it.speedMps }.maxOrNull()
+        val last = lap.samples.lastOrNull()
+        val avg = last?.takeIf { it.timeSeconds > 0 }?.let { it.distanceMeters / it.timeSeconds }
+        val latG = lap.samples.mapNotNull { it.lateralG }.maxOfOrNull { kotlin.math.abs(it) }
+        val lonG = lap.samples.mapNotNull { it.longitudinalG }.maxOfOrNull { kotlin.math.abs(it) }
+        fun kmh(v: Double?) = v?.let { String.format(Locale.US, "%.1f", it * 3.6) } ?: "--"
+        fun g(v: Double?) = v?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+        return "\nLap $number: top ${kmh(top)} km/h | avg ${kmh(avg)} km/h | " +
+            "peak lat ${g(latG)} g | peak long ${g(lonG)} g | " +
+            (last?.let { String.format(Locale.US, "%.2f", it.distanceMeters / 1000) } ?: "--") + " km"
     }
 
     /** Column headers: each lap's label and its total time; ref/best lap tagged. */
@@ -498,6 +585,88 @@ class SectorAnalysisActivity : Activity() {
                 LinearLayout.LayoutParams(dp(96), dp(44)).apply { leftMargin = dp(4); topMargin = dp(2) })
         }
         return row
+    }
+
+    /** RaceChrono "Summary" mode: time, delta vs best, distance, top speed per lap. */
+    private fun summaryRows(report: SectorReport, bestLap: LapSectorResult?) {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("LAP", "TIME", "Δ BEST", "DIST", "TOP km/h").forEachIndexed { i, t ->
+            row.addView(cell(t, cream, bold = true), LinearLayout.LayoutParams(
+                if (i == 0) dp(120) else dp(76), dp(36)).apply { if (i > 0) leftMargin = dp(4) })
+        }
+        tableBox.addView(row)
+        for (lap in report.laps) {
+            val tele = lastLaps.firstOrNull { it.id == lap.lapId }
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val delta = if (bestLap != null && lap.lapId != bestLap.lapId)
+                SectorFormat.deltaSeconds(lap.durationSeconds, bestLap.durationSeconds) else ""
+            val values = listOf(lap.label, SectorFormat.seconds(lap.durationSeconds), delta,
+                tele?.samples?.lastOrNull()?.let { String.format(Locale.US, "%.0f m", it.distanceMeters) } ?: "--",
+                tele?.samples?.mapNotNull { it.speedMps }?.maxOrNull()
+                    ?.let { String.format(Locale.US, "%.1f", it * 3.6) } ?: "--")
+            values.forEachIndexed { i, v ->
+                r.addView(cell(v, if (lap.lapId == bestLap?.lapId) good else cream),
+                    LinearLayout.LayoutParams(if (i == 0) dp(120) else dp(76), dp(40))
+                        .apply { if (i > 0) leftMargin = dp(4); topMargin = dp(2) })
+            }
+            tableBox.addView(r)
+        }
+    }
+
+    /** RaceChrono "Splits" mode: cumulative time at each sector end. */
+    private fun splitRows(report: SectorReport, bestLap: LapSectorResult?) {
+        tableBox.addView(headerRow(report, bestLap))
+        for (sector in report.sectors) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(cell("Split ${sector.index + 1}\n@ ${"%.0f".format(sector.endDistanceM)} m", cream, bold = true),
+                LinearLayout.LayoutParams(dp(92), dp(44)).apply { topMargin = dp(2) })
+            for (lap in report.laps) {
+                val cumulative = lap.sectors
+                    .filter { it.sectorIndex <= sector.index }
+                    .mapNotNull { it.timeSeconds }.sum().takeIf { lap.sectors.isNotEmpty() }
+                val text = SectorFormat.seconds(cumulative) + "\n" +
+                    SectorFormat.deltaSeconds(cumulative, bestLap?.let { b ->
+                        b.sectors.filter { it.sectorIndex <= sector.index }.mapNotNull { it.timeSeconds }.sum()
+                    })
+                row.addView(cell(text, if (lap.lapId == bestLap?.lapId) good else muted,
+                    bold = lap.lapId == bestLap?.lapId),
+                    LinearLayout.LayoutParams(dp(96), dp(44)).apply { leftMargin = dp(4); topMargin = dp(2) })
+            }
+            tableBox.addView(row)
+        }
+    }
+
+    /** RaceChrono channel mode: max / min / avg of recorded channels per lap. */
+    private fun channelRows() {
+        data class C(val label: String, val get: (TelemetryPoint) -> Double?)
+        val channels = listOf(
+            C("speed km/h") { it.speedMps?.times(3.6) },
+            C("lateral G") { it.lateralG },
+            C("longitudinal G") { it.longitudinalG },
+            C("pedal %") { it.pedalPercent })
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(cell("CHANNEL", cream, bold = true), LinearLayout.LayoutParams(dp(120), dp(36)))
+        lastLaps.forEach {
+            row.addView(cell(it.label, cream, bold = true).apply { maxLines = 3 },
+                LinearLayout.LayoutParams(dp(120), dp(36)).apply { leftMargin = dp(4) })
+        }
+        tableBox.addView(row)
+        for (c in channels) {
+            for (stat in listOf("max", "avg", "min")) {
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                r.addView(cell("${c.label}\n$stat", muted), LinearLayout.LayoutParams(dp(120), dp(40)))
+                for (lap in lastLaps) {
+                    val vs = lap.samples.mapNotNull(c.get)
+                    val v = when (stat) {
+                        "max" -> vs.maxOrNull(); "min" -> vs.minOrNull()
+                        else -> if (vs.isEmpty()) null else vs.average()
+                    }
+                    r.addView(cell(v?.let { String.format(Locale.US, "%.1f", it) } ?: "--", cream),
+                        LinearLayout.LayoutParams(dp(120), dp(40)).apply { leftMargin = dp(4); topMargin = dp(2) })
+                }
+                tableBox.addView(r)
+            }
+        }
     }
 
     private fun cell(text: String, color: Int, bold: Boolean = false) =

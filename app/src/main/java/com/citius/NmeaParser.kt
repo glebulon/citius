@@ -21,7 +21,7 @@ sealed interface NmeaEvent {
         val hdop: Double?,
         val altitudeMeters: Double? = null
     ) : NmeaEvent
-    data class Invalid(val reason: String) : NmeaEvent
+    data class Invalid(val reason: String, val raw: String? = null) : NmeaEvent
 }
 
 object NmeaParser {
@@ -33,11 +33,16 @@ object NmeaParser {
         val kind = line.substring(3, 6)
         if (kind != "RMC" && kind != "GGA") return null
         val star = line.lastIndexOf('*')
-        if (star != line.length - 3) return NmeaEvent.Invalid("Missing NMEA checksum")
+        if (star != line.length - 3) return NmeaEvent.Invalid("Missing NMEA checksum", line)
         val expected = line.substring(star + 1).toIntOrNull(16)
-            ?: return NmeaEvent.Invalid("Invalid NMEA checksum")
+            ?: return NmeaEvent.Invalid("Invalid NMEA checksum", line)
+        // Standard NMEA checksum; the XGPS160 instead XORs 'GP'-style sentences
+        // with the leading 'G' skipped, so accept that variant before rejecting.
         val actual = line.substring(1, star).fold(0) { sum, char -> sum xor char.code }
-        if (expected != actual) return NmeaEvent.Invalid("NMEA checksum mismatch")
+        if (expected != actual &&
+            !(line.startsWith("\$GP") &&
+                expected == line.substring(2, star).fold(0) { sum, char -> sum xor char.code })
+        ) return NmeaEvent.Invalid("NMEA checksum mismatch", line)
         val fields = line.substring(1, star).split(',')
 
         if (kind == "GGA") {
@@ -53,14 +58,14 @@ object NmeaParser {
             )
         }
         if (fields.size < 7 || fields[2] != "A") {
-            return NmeaEvent.Invalid("GPS reports no valid position")
+            return NmeaEvent.Invalid("GPS reports no valid position", line)
         }
         val utc = fields[1]
-        if (!validUtc(utc)) return NmeaEvent.Invalid("Invalid GPS timestamp")
+        if (!validUtc(utc)) return NmeaEvent.Invalid("Invalid GPS timestamp", line)
         val latitude = coordinate(fields[3], fields[4], 90)
         val longitude = coordinate(fields[5], fields[6], 180)
         if (latitude == null || longitude == null) {
-            return NmeaEvent.Invalid("Coordinates outside valid range")
+            return NmeaEvent.Invalid("Coordinates outside valid range", line)
         }
         val knots = fields.getOrNull(7)?.toDoubleOrNull()
         val speed = knots?.takeIf { it.isFinite() && it >= 0 }?.times(1.852)

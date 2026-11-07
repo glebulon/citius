@@ -137,6 +137,7 @@ class MainActivity : Activity() {
         camera.diagnosticSink = { value, phase ->
             (session ?: pendingRunClose)?.cameraDiagnostic(value, phase)
         }
+        camera.events = { line -> (session ?: pendingRunClose)?.event("camera", line) }
         renderCamera(camera.state)
         renderLog()
         handler.postDelayed(tick, 1000)
@@ -514,8 +515,10 @@ class MainActivity : Activity() {
                 actions += "View run results" to { showRunResults(dir) }
             }
             info.runFiles.filter { it.name.endsWith(".csv") }.forEach { runCsv ->
-                actions += "Share ${runCsv.name.removeSuffix(".csv")} (.CSV)" to {
-                    shareFiles(listOf(runCsv), emailOnly = false)
+                val stem = runCsv.name.removeSuffix(".csv")
+                val clock = info.clockFiles.firstOrNull { it.name == "$stem-clock.csv" }
+                actions += "Share $stem (.CSV${if (clock != null) " + clock.csv" else ""})" to {
+                    shareFiles(listOfNotNull(runCsv, clock), emailOnly = false)
                 }
             }
         }
@@ -528,17 +531,50 @@ class MainActivity : Activity() {
                 shareFiles(files, emailOnly = false)
             }
         }
+        if (info.auxFiles.isNotEmpty()) {
+            actions += "Share diagnostic logs (${info.auxFiles.size} files)" to {
+                shareFiles(info.auxFiles, emailOnly = false)
+            }
+        }
+        val everything = info.shareable + info.auxFiles
+        if (everything.isNotEmpty()) {
+            actions += "Email session + debug logs (${everything.size} files)" to {
+                shareFiles(everything, emailOnly = true)
+            }
+        }
         if (info.isAutocross || csv.isFile) {
             actions += "Analyze sectors" to {
                 startActivity(SectorAnalysisActivity.intent(this, dir.name))
             }
+        }
+        actions += "Rename session..." to {
+            val input = EditText(this).apply {
+                hint = "Session name"
+                setText(info.title ?: "")
+                setTextColor(Color.BLACK); setBackgroundColor(Color.WHITE); setPadding(24, 12, 24, 12)
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Rename ${dir.name}")
+                .setView(input)
+                .setPositiveButton("SAVE") { _, _ ->
+                    val file = if (info.isAutocross) File(dir, AutocrossSession.COURSE_FILE)
+                        else info.csv?.let { File(dir, it.nameWithoutExtension + ".txt") }
+                    if (file == null) { message("No metadata file to name."); return@setPositiveButton }
+                    val kept = if (file.isFile) file.readLines()
+                        .filter { !it.startsWith("name=") } else emptyList()
+                    file.writeText((listOf("name=" + input.text.toString().trim().replace('\n', ' ')) +
+                        kept).joinToString("\n") + "\n")
+                    showExportOptions(dir, allSessions)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
         actions += "Delete this session" to {
             confirmDelete(listOf(dir), onCancel = { showExportOptions(dir, allSessions) })
         }
         if (allSessions.size > 1) {
             actions += "Choose another session (${allSessions.size} available)..." to {
-                val names = allSessions.map { it.name }.toTypedArray()
+                val names = allSessions.map { SessionStore.info(it).displayName }.toTypedArray()
                 AlertDialog.Builder(this)
                     .setTitle("Select session to export")
                     .setItems(names) { _, idx -> showExportOptions(allSessions[idx], allSessions) }
@@ -547,7 +583,7 @@ class MainActivity : Activity() {
             }
         }
         AlertDialog.Builder(this)
-            .setTitle("Export session ${dir.name}")
+            .setTitle("Export session ${info.displayName}")
             .setItems(actions.map { it.first }.toTypedArray()) { _, idx -> actions[idx].second() }
             .setNegativeButton("Cancel", null)
             .show()
@@ -555,20 +591,36 @@ class MainActivity : Activity() {
 
     private fun showRunResults(dir: File) {
         val records = AutocrossSession.load(dir).runRecords()
-        val text = if (records.isEmpty()) "No runs recorded."
-        else records.joinToString("\n") { r ->
-            "Run ${r.index}: " +
-                (r.durationSeconds?.let { String.format(Locale.US, "%.3f s", it) } ?: "--") +
-                "  ${r.status}  (${r.stem})"
+        if (records.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("Runs in ${dir.name}")
+                .setMessage("No runs recorded.").setPositiveButton("OK", null).show()
+            return
         }
-        AlertDialog.Builder(this)
-            .setTitle("Runs in ${dir.name} (GPS timing, not official)")
-            .setMessage(text)
-            .setPositiveButton("OK", null)
-            .setNeutralButton("SECTORS") { _, _ ->
-                startActivity(SectorAnalysisActivity.intent(this, dir.name))
-            }
-            .show()
+        fun invalidSet() = File(dir, "invalid.txt").takeIf { it.isFile }
+            ?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toMutableSet()
+            ?: mutableSetOf()
+        fun show() {
+            val invalid = invalidSet()
+            AlertDialog.Builder(this)
+                .setTitle("Runs in ${dir.name} — tap to mark invalid/valid")
+                .setItems(records.map { r ->
+                    "Run ${r.index}: " +
+                        (r.durationSeconds?.let { String.format(Locale.US, "%.3f s", it) } ?: "--") +
+                        "  ${r.status}" + (if (r.stem in invalid) "  (invalid)" else "")
+                }.toTypedArray()) { _, i ->
+                    val set = invalidSet()
+                    val stem = records[i].stem
+                    if (!set.remove(stem)) set += stem
+                    File(dir, "invalid.txt").writeText(set.sorted().joinToString("\n") + "\n")
+                    show()
+                }
+                .setPositiveButton("OK", null)
+                .setNeutralButton("SECTORS") { _, _ ->
+                    startActivity(SectorAnalysisActivity.intent(this, dir.name))
+                }
+                .show()
+        }
+        show()
     }
 
     private fun shareFiles(files: List<File>, emailOnly: Boolean) {
@@ -713,6 +765,8 @@ class MainActivity : Activity() {
                 "  |  HDOP ${event.hdop ?: "--"}  |  REJECTED $rejected"
             is NmeaEvent.Invalid -> {
                 rejected++
+                session?.event("gps",
+                    "nmea rejected: ${event.reason}" + (event.raw?.let { " | $it" } ?: ""))
                 gpsStatus.text = "GPS / ${event.reason}"
             }
         }
@@ -736,15 +790,70 @@ class MainActivity : Activity() {
 
     private fun autocrossClicked() {
         if (session != null || pendingRunClose != null) {
-            message("Stop the current manual log before arming autocross.")
+            message("Stop the current manual log before starting a session.")
             return
         }
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
             message("The camera is already recording or busy; autocross cannot take control of it.")
             return
         }
-        loadCourseDrafts()
-        showAutoSetup()
+        showTrackPicker()
+    }
+
+    /** Session start = pick a named track or create a new one (RaceChrono flow). */
+    private fun showTrackPicker() {
+        val all = TrackStore.list(filesDir)
+        val fix = lastFix
+        // RaceChrono-style suggestion: nearest track first, with distance.
+        val tracks = fix?.let {
+            all.sortedBy { t ->
+                SectorAnalysis.meters(GeoPoint(it.latitude, it.longitude), t.course.start.center)
+            }
+        } ?: all
+        val items = tracks.map { t ->
+            fix?.let {
+                String.format(Locale.US, "%s  (%.1f km to start)", t.name,
+                    SectorAnalysis.meters(GeoPoint(it.latitude, it.longitude),
+                        t.course.start.center) / 1000)
+            } ?: t.name
+        }.toTypedArray() + "New track..."
+        AlertDialog.Builder(this)
+            .setTitle(if (tracks.isEmpty()) "No saved tracks — create one" else "Select track")
+            .setItems(items) { _, index ->
+                if (index == tracks.size) {
+                    loadCourseDrafts()
+                    showAutoSetup()
+                } else armFromTrack(tracks[index])
+            }
+            .setNeutralButton("DELETE TRACK...") { _, _ -> showDeleteTrack(tracks) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showDeleteTrack(tracks: List<TrackStore.Track>) {
+        if (tracks.isEmpty()) { message("No saved tracks to delete."); return }
+        AlertDialog.Builder(this)
+            .setTitle("Delete which track?")
+            .setItems(tracks.map { it.name }.toTypedArray()) { _, index ->
+                val track = tracks[index]
+                AlertDialog.Builder(this)
+                    .setMessage("Delete saved track '${track.name}'? Recorded sessions keep their own course copy.")
+                    .setPositiveButton("DELETE") { _, _ -> TrackStore.delete(track) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun armFromTrack(track: TrackStore.Track) {
+        if (!beginAutoSession(track.course, "track '${track.name}'", track.name)) return
+        lastFix?.let { fix ->
+            val d = SectorAnalysis.meters(
+                GeoPoint(fix.latitude, fix.longitude), track.course.start.center)
+            if (d > 500) message(String.format(Locale.US,
+                "Note: '%s' start is %.1f km away — is this the right track?", track.name, d / 1000))
+        }
     }
 
     private fun loadCourseDrafts() {
@@ -762,7 +871,7 @@ class MainActivity : Activity() {
             p.getString("start_heading", "")!!, p.getString("start_width", "10")!!)
         finishDraft = GateDraft(point("finish_lat", "finish_lon"),
             p.getString("finish_heading", "")!!, p.getString("finish_width", "10")!!)
-        stagingDraft = GateDraft(point("staging_lat", "staging_lon"), width = p.getString("staging_width", "10")!!)
+        stagingDraft = GateDraft(width = p.getString("staging_width", "10")!!)
         bufferDraft = p.getString("buffer", "3.048")!!
     }
 
@@ -833,7 +942,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         box.addView(widthRow, rowHeight(40))
-        widthRow.addView(label(if (target == 3) "Staging radius (m)" else "Gate width (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
+        widthRow.addView(label("Gate width (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
         val widthEdit = EditText(this).apply {
             setText(draft.width)
             setupEdits["width$target"] = this
@@ -852,7 +961,6 @@ class MainActivity : Activity() {
         setupEdits["width1"]?.text?.toString()?.trim()?.let { startDraft.width = it }
         setupEdits["heading2"]?.text?.toString()?.trim()?.let { finishDraft.heading = it }
         setupEdits["width2"]?.text?.toString()?.trim()?.let { finishDraft.width = it }
-        setupEdits["width3"]?.text?.toString()?.trim()?.let { stagingDraft.width = it }
         bufferEdit?.text?.toString()?.trim()?.let { bufferDraft = it }
     }
 
@@ -872,8 +980,6 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         content.addView(gateEditor("FINISH GATE", finishDraft, 2),
             LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        content.addView(gateEditor("STAGING AREA", stagingDraft, 3),
-            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         val bufferRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -886,14 +992,17 @@ class MainActivity : Activity() {
         }
         bufferRow.addView(bufferEdit, LinearLayout.LayoutParams(0, -1, 1f))
         setupDialog = AlertDialog.Builder(this)
-            .setTitle("Autocross course setup")
+            .setTitle("New track")
             .setView(ScrollView(this).apply { addView(content) })
-            .setPositiveButton("ARM SESSION", null)
+            .setPositiveButton("START SESSION", null)
+            .setNeutralButton("SAVE TRACK", null)
             .setNegativeButton("Cancel", null)
             .show()
         // Kept open on invalid input so the user can fix entries.
         setupDialog?.getButton(AlertDialog.BUTTON_POSITIVE)
             ?.setOnClickListener { armFromDrafts() }
+        setupDialog?.getButton(AlertDialog.BUTTON_NEUTRAL)
+            ?.setOnClickListener { saveTrackFromDrafts() }
         previewDraftCourse()
     }
 
@@ -906,7 +1015,7 @@ class MainActivity : Activity() {
             val finish = TimingLine(finishDraft.point ?: return null, heading(finishDraft.heading) ?: return null,
                 finishDraft.width.toDoubleOrNull() ?: return null)
             Course(start, finish, bufferDraft.toDoubleOrNull() ?: return null,
-                stagingDraft.point, stagingDraft.width.toDoubleOrNull() ?: return null)
+                null, stagingDraft.width.toDoubleOrNull() ?: return null)
         } catch (e: IllegalArgumentException) {
             null
         }
@@ -917,18 +1026,9 @@ class MainActivity : Activity() {
         if (autoEngine == null) showCourseOnMap(draftCourse())
     }
 
-    private fun armFromDrafts() {
+    /** Validates the setup drafts and builds a [Course], or null after showing the error. */
+    private fun courseFromDrafts(): Course? {
         captureDraftsFrom()
-        // Re-check exclusivity: state may have changed while the dialog was open.
-        if (autoEngine != null || session != null || pendingRunClose != null) {
-            message("A log or autocross session is already active.")
-            setupDialog?.dismiss()
-            return
-        }
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            message("The camera is already recording or busy; autocross cannot take control of it.")
-            return
-        }
         fun parseHeading(text: String) = text.toDoubleOrNull()?.let { ((it % 360.0) + 360.0) % 360.0 }
         val start = startDraft
         val finish = finishDraft
@@ -940,42 +1040,78 @@ class MainActivity : Activity() {
         when {
             start.point == null || finish.point == null -> {
                 message("Set both the start and finish gate positions first.")
-                return
+                return null
             }
             startHeading == null || finishHeading == null -> {
                 message("Set the travel direction for both gates on the map.")
-                return
-            }
-            stagingDraft.point == null || stagingDraft.width.toDoubleOrNull()?.let { it in 1.0..100.0 } != true -> {
-                message("Set a staging area before the start, with a radius between 1 and 100 meters.")
-                return
+                return null
             }
             startWidth == null || startWidth !in 0.1..1000.0 ||
                 finishWidth == null || finishWidth !in 0.1..1000.0 -> {
                 message("Gate width must be between 0.1 and 1000 meters.")
-                return
+                return null
             }
             buffer == null || buffer <= 0.0 || buffer > 100.0 -> {
                 message("Record buffer must be between 0 and 100 meters (10 ft = 3.048).")
-                return
+                return null
             }
         }
-        val course = try {
+        val stagingRadius = stagingDraft.width.toDoubleOrNull()?.takeIf { it in 1.0..100.0 } ?: 10.0
+        // Staging is always derived: the whole circle sits behind the pre-start
+        // buffer gate, so a staged car must cross START forward before FINISH.
+        val staging = run {
+            val rad = Math.toRadians(startHeading!!)
+            val back = buffer!! + stagingRadius + 2.0
+            GeoPoint(
+                start.point!!.latitude - Math.cos(rad) * back / 111320.0,
+                start.point!!.longitude - Math.sin(rad) * back /
+                    (111320.0 * Math.cos(Math.toRadians(start.point!!.latitude)))
+            )
+        }
+        return try {
             Course(
                 TimingLine(start.point!!, startHeading!!, startWidth!!),
                 TimingLine(finish.point!!, finishHeading!!, finishWidth!!),
-                buffer!!, stagingDraft.point, stagingDraft.width.toDouble()
+                buffer!!, staging, stagingRadius
             )
         } catch (error: IllegalArgumentException) {
             message(error.message ?: "Invalid course")
+            null
+        }
+    }
+
+    private fun armFromDrafts() {
+        // Re-check exclusivity: state may have changed while the dialog was open.
+        if (autoEngine != null || session != null || pendingRunClose != null) {
+            message("A log or autocross session is already active.")
+            setupDialog?.dismiss()
             return
         }
+        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
+            message("The camera is already recording or busy; autocross cannot take control of it.")
+            return
+        }
+        val course = courseFromDrafts() ?: return
+        if (beginAutoSession(course, "a custom course", null)) promptSaveTrack(course)
+    }
+
+    /** SAVE TRACK in the setup dialog: name the course without starting a session. */
+    private fun saveTrackFromDrafts() {
+        val course = courseFromDrafts() ?: return
+        setupDialog?.dismiss()
+        promptSaveTrack(course)
+    }
+
+    /** Creates the autocross session folder and arms the timing engine. */
+    private fun beginAutoSession(course: Course, description: String, trackName: String?): Boolean {
         val root = LogFileProvider.sessionsRoot(this)
+        val metadata = if (trackName == null) sessionMetadata()
+            else sessionMetadata() + ("track" to trackName)
         val auto = try {
-            AutocrossSession.create(root, sessionMetadata(), course)
+            AutocrossSession.create(root, metadata, course)
         } catch (error: Exception) {
             message("Cannot create the autocross session: ${error.message}")
-            return
+            return false
         }
         setupDialog?.dismiss()
         saveCourseDrafts()
@@ -992,10 +1128,33 @@ class MainActivity : Activity() {
         updateMapCourse()
         renderAuto()
         freshFix()?.let { handleAutoGpsEvent(NmeaEvent.Fix(it)) }
-        message("Autocross armed in ${auto.dir.name}. Enter staging or tap STAGE NOW to start " +
-            "recording before your run. The timer starts only at START; the session stays armed " +
-            "until END SESSION. Times are GPS-derived " +
-            "estimates, not official timing.")
+        message("Autocross armed in ${auto.dir.name} with $description. Enter staging or tap " +
+            "STAGE NOW to start recording before your run. The timer starts only at START; the " +
+            "session stays armed until END SESSION. Times are GPS-derived estimates, not " +
+            "official timing." +
+            if (trackName == null)
+                " Staging was auto-placed before the start line." else "")
+        return true
+    }
+
+    /** Offer to store a freshly-created course as a reusable named track. */
+    private fun promptSaveTrack(course: Course) {
+        val input = EditText(this).apply {
+            hint = "Track name (e.g. Devens Lot)"
+            setTextColor(Color.BLACK)
+            setBackgroundColor(Color.WHITE)
+            setPadding(24, 12, 24, 12)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Save this track?")
+            .setMessage("Name it once and reuse it for future sessions without re-placing gates.")
+            .setView(input)
+            .setPositiveButton("SAVE") { _, _ ->
+                val saved = TrackStore.save(filesDir, input.text.toString(), course)
+                message("Track saved as '${saved.name}'. Pick it on the next START SESSION.")
+            }
+            .setNegativeButton("Skip", null)
+            .show()
     }
 
     private fun confirmEndAutocross() {
@@ -1022,6 +1181,7 @@ class MainActivity : Activity() {
 
     private fun arbiter(): CameraReconciler = cameraArbiter ?: CameraReconciler(
         issueStart = { settled ->
+            (session ?: pendingRunClose)?.event("camera", "reconciler: start requested")
             try {
                 camera.startRecording(afterAttempt = {
                     settled()
@@ -1032,6 +1192,7 @@ class MainActivity : Activity() {
             }
         },
         issueStop = { settled ->
+            (session ?: pendingRunClose)?.event("camera", "reconciler: stop requested")
             try {
                 camera.stopRecording {
                     settled()
@@ -1214,10 +1375,10 @@ class MainActivity : Activity() {
     }
 
     private fun configureMapPick() {
-        val draft = when (mapPickTarget) { 1 -> startDraft; 2 -> finishDraft; else -> stagingDraft }
+        val draft = if (mapPickTarget == 1) startDraft else finishDraft
         val point = draft.point
         map.evaluateJavascript("editGate(${point?.latitude ?: "null"},${point?.longitude ?: "null"}," +
-            "${draft.heading.toDoubleOrNull() ?: 0.0},${draft.width.toDoubleOrNull() ?: 10.0},${mapPickTarget == 3},$mapPickTarget)", null)
+            "${draft.heading.toDoubleOrNull() ?: 0.0},${draft.width.toDoubleOrNull() ?: 10.0},false,$mapPickTarget)", null)
     }
 
     private fun cancelMapPick() {
@@ -1236,7 +1397,7 @@ class MainActivity : Activity() {
             val parts = value?.removeSurrounding("\"")?.split(",")
             val selection = runCatching {
                 require(parts?.size == 4)
-                val draft = when (target) { 1 -> startDraft; 2 -> finishDraft; else -> stagingDraft }
+                val draft = if (target == 1) startDraft else finishDraft
                 draft.point = GeoPoint(parts!![0].toDouble(), parts[1].toDouble())
                 draft.heading = parts[2]
                 draft.width = parts[3]
@@ -1254,8 +1415,8 @@ class MainActivity : Activity() {
         stageButton.visibility = if (engine != null) View.VISIBLE else View.GONE
         stageButton.isEnabled = engine?.state == AutocrossTiming.State.ARMED && pendingRunClose == null
         if (engine == null) {
-            autocrossButton.text = "AUTOCROSS"
-            autoStatus.text = lastAutoResult ?: "Autocross: tap AUTOCROSS to arm a session"
+            autocrossButton.text = "START SESSION"
+            autoStatus.text = lastAutoResult ?: "Autocross: tap START SESSION to pick a track"
             autoStatus.setTextColor(muted)
             return
         }
@@ -1329,7 +1490,11 @@ class MainActivity : Activity() {
         }
         box.postDelayed(ticker, 1000)
         updateCameraDiagnostics()
-        if (camera.state.connected && !camera.state.busy) runCommand { camera.checkClock() }
+        // Read-only clock probes are safe mid-capture; the auto-check stays
+        // off while recording so opening this dialog never disturbs a run.
+        if (camera.state.connected && !camera.state.busy && !camera.state.recording) {
+            runCommand { camera.checkClock() }
+        }
     }
 
     private fun updateCameraDiagnostics() {
@@ -1340,42 +1505,26 @@ class MainActivity : Activity() {
         diagnosticWifiButton?.isEnabled = state.connected && !state.busy && !state.wifi
         val value = camera.diagnostic
         target.text = buildString {
-            append("Phone UTC now: ${java.time.Instant.now()}\n")
-            append("Camera: ${if (state.connected) "${state.name} (${if (state.wifi) "WiFi" else "BLE"})" else "not connected"}\n")
-            append("Sync status: ${state.clockStatus}\n")
-            if (state.busy) append("${state.status}…\n")
+            append("Camera: ${if (state.connected) "${state.name} (${if (state.wifi) "WiFi" else "BLE"})" else "not connected"}")
+            if (state.recording) append("  REC")
+            if (state.busy) append("  ·  ${state.status}…")
+            append("\nSync: ${state.clockStatus}\n")
             if (value != null) {
                 val age = (SystemClock.elapsedRealtimeNanos() - value.midpointNs) / 1e9
-                append(String.format(Locale.US, "\nLast check: %.1f s ago%s\n", age, if (age > 30) " (STALE)" else ""))
-                append("Camera media clock: ${value.raw} ${value.unit ?: "(unit unverified)"}\n")
-                append("Phone UTC at check: ${java.time.Instant.ofEpochMilli(value.phoneUtcMs.toLong())}\n")
-                value.ratePpm?.let {
-                    append(String.format(Locale.US, "Clock rate vs phone: %+.1f ppm\n", it))
-                }
-                append(String.format(Locale.US, "Read round trip: %.3f ms\n", value.rttMs))
-                value.uncertaintyMs?.let { append(String.format(Locale.US, "Mapping uncertainty: ±%.3f ms\n", it)) }
+                append(String.format(Locale.US, "Last check: %.0f s ago — %s, rtt %.0f ms",
+                    age, value.status, value.rttMs))
+                value.ratePpm?.let { append(String.format(Locale.US, ", %+.0f ppm", it)) }
+                value.uncertaintyMs?.let { append(String.format(Locale.US, ", ±%.1f ms", it)) }
+                append("\n")
             }
-            val history = camera.diagnostics
-            if (history.isNotEmpty()) {
-                append("\nChecks (newest last):\n")
-                for (entry in history.takeLast(8)) {
-                    val age = (SystemClock.elapsedRealtimeNanos() - entry.midpointNs) / 1e9
-                    append(String.format(Locale.US,
-                        "  %5.0f s ago  raw=%d %s rtt=%.0fms%s %s\n",
-                        age, entry.raw, entry.unit ?: "?", entry.rttMs,
-                        entry.ratePpm?.let { String.format(Locale.US, " %+.0fppm", it) } ?: "",
-                        entry.status))
-                }
+            val checks = camera.diagnostics.size
+            if (checks > 0) {
+                append("Checks: $checks probes · ${camera.diagnostics.count { it.status == "measured" }} measured\n")
             }
-            val reads = camera.optionReads
-            if (reads.isNotEmpty()) {
-                append("\nClock options (raw):\n")
-                for (line in reads.takeLast(10)) append("  $line\n")
+            if (camera.optionReads.isNotEmpty()) {
+                append("Clock options: ${camera.optionReads.size} reads\n")
             }
-            append("\nThe camera media clock has its own origin; it is not the camera's displayed date/time. " +
-                "The SDK cannot read back that wall clock. Sending phone time does not verify it. " +
-                "Clock checks are read-only; setting time is available only while idle. " +
-                "Measurements are saved as camera_sync metadata in session CSVs for web alignment.")
+            append("\nEvery probe and option read is written to the session's event/clock logs; share them via EXPORT → diagnostic logs. Setting time is available only while idle.")
         }
     }
 

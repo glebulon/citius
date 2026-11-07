@@ -67,7 +67,9 @@ data class SectorReport(
     val theoreticalBestSeconds: Double?,
     val bestLapSeconds: Double?,
     val warnings: List<String>,
-    val insights: List<String>
+    val insights: List<String>,
+    /** Auto-detected boundaries as reusable track gates; empty when the track already defined them. */
+    val generatedGates: List<TimingLine> = emptyList()
 )
 
 object SectorAnalysis {
@@ -76,7 +78,8 @@ object SectorAnalysis {
     private const val GATE_HALF_WIDTH = 15.0
 
     /** Detect once; compare using fixed spatial gates, never per-lap re-segmentation. */
-    fun analyze(laps: List<TelemetryLap>): SectorReport {
+    fun analyze(laps: List<TelemetryLap>, preferredReferenceId: String? = null,
+                courseSectors: List<TimingLine>? = null): SectorReport {
         val warnings = mutableListOf(
             "Sectors are fixed GPS gates from the first usable complete lap (30 m wide). " +
                 "Check course consistency; GPS noise and nearby course crossings can affect splits.",
@@ -88,24 +91,43 @@ object SectorAnalysis {
                 "turn, sweeper, slalom, or complex elements."
         )
         val prepared = laps.map { it to prepare(it) }
-        val reference = prepared.firstOrNull { it.first.complete && it.second != null }
+        val usable = { it: Pair<TelemetryLap, List<TelemetryPoint>?> -> it.first.complete && it.second != null }
+        val reference = (preferredReferenceId?.let { id -> prepared.firstOrNull { usable(it) && it.first.id == id } }
+            ?: prepared.firstOrNull(usable))
             ?: return SectorReport(null, emptyList(), prepared.map { (lap, _) ->
                 LapSectorResult(lap.id, lap.label, null, emptyList(), lap.warnings + invalidReason(lap))
             }, emptyList(), null, null, warnings + "No usable complete lap. Need increasing timestamps, GPS position, and no gap over 1 s.", emptyList())
         val ref = reference.second!!
-        val turnZones = detectTurnZones(ref)
-        if (turnZones.isEmpty()) warnings += "No qualifying cornering intervals found; using one whole-lap sector."
-        val elements = if (turnZones.isEmpty()) emptyList() else groupElements(turnZones, ref)
-        val plans = if (turnZones.isEmpty()) {
-            listOf(SectorPlan(0.0, ref.last().distanceMeters, emptyList(), "WHOLE LAP"))
-        } else buildSectorPlans(ref, elements)
-        val boundaries = listOf(0.0) + plans.map { it.endDistanceM }
-        val gates = plans.dropLast(1).map { plan ->
-            val p = atDistance(ref, plan.endDistanceM)
-            val before = atDistance(ref, max(0.0, plan.endDistanceM - 5))
-            val after = atDistance(ref, min(ref.last().distanceMeters, plan.endDistanceM + 5))
-            Gate(p.position, heading(before.position, after.position))
+        // Stored track sectors win: boundaries between the course's own split gates,
+        // deterministic for every session on this track.
+        val storedGates = courseSectors?.takeIf { it.isNotEmpty() }
+            ?.map { Gate(it.center, it.headingDeg) }
+        val courseBounds = storedGates?.let { sg -> matchGates(ref, ref, sg)?.map { t -> distanceAtTime(ref, t) } }
+        if (storedGates != null && courseBounds == null)
+            warnings += "Stored track sector gates do not match the reference lap; auto-detecting sectors instead."
+        val plans: List<SectorPlan>
+        val gates: List<Gate>
+        if (storedGates != null && courseBounds != null) {
+            val bounds = listOf(0.0) + courseBounds + ref.last().distanceMeters
+            plans = bounds.zipWithNext().mapIndexed { i, (s, e) ->
+                SectorPlan(s, e, emptyList(), "course ${i + 1}")
+            }
+            gates = storedGates
+        } else {
+            val turnZones = detectTurnZones(ref)
+            if (turnZones.isEmpty()) warnings += "No qualifying cornering intervals found; using one whole-lap sector."
+            val elements = if (turnZones.isEmpty()) emptyList() else groupElements(turnZones, ref)
+            plans = if (turnZones.isEmpty()) {
+                listOf(SectorPlan(0.0, ref.last().distanceMeters, emptyList(), "WHOLE LAP"))
+            } else buildSectorPlans(ref, elements)
+            gates = plans.dropLast(1).map { plan ->
+                val p = atDistance(ref, plan.endDistanceM)
+                val before = atDistance(ref, max(0.0, plan.endDistanceM - 5))
+                val after = atDistance(ref, min(ref.last().distanceMeters, plan.endDistanceM + 5))
+                Gate(p.position, heading(before.position, after.position))
+            }
         }
+        val boundaries = listOf(0.0) + plans.map { it.endDistanceM }
         val specs = plans.mapIndexed { i, plan ->
             val apex = plan.zones.minByOrNull { ref[it.centerIndex].speedMps ?: Double.MAX_VALUE }
             SectorSpec(
@@ -146,7 +168,9 @@ object SectorAnalysis {
         return SectorReport(reference.first.id, definitions, results, bests,
             bests.takeIf { it.size == definitions.size }?.sumOf { it.timeSeconds },
             results.mapNotNull { it.durationSeconds }.minOrNull(), warnings,
-            buildInsights(results, bests, definitions))
+            buildInsights(results, bests, definitions),
+            if (storedGates == null) gates.map { TimingLine(it.center, it.heading, 30.0) }
+            else emptyList())
     }
 
     private fun invalidReason(lap: TelemetryLap) =
@@ -513,6 +537,17 @@ object SectorAnalysis {
         }
         if (lo == 0) return points[0]
         return interpolate(points[lo - 1], points[lo], time)
+    }
+
+    /** Distance covered at time [t], linearly interpolated between fixes. */
+    private fun distanceAtTime(points: List<TelemetryPoint>, t: Double): Double {
+        val i = points.indexOfFirst { it.timeSeconds >= t }
+        if (i <= 0) return points.firstOrNull()?.distanceMeters ?: 0.0
+        val a = points[i - 1]
+        val b = points[i]
+        return if (b.timeSeconds == a.timeSeconds) b.distanceMeters
+        else a.distanceMeters + (b.distanceMeters - a.distanceMeters) *
+            (t - a.timeSeconds) / (b.timeSeconds - a.timeSeconds)
     }
 
     private fun atDistance(points: List<TelemetryPoint>, distance: Double): TelemetryPoint {

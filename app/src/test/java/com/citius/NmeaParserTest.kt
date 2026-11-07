@@ -23,6 +23,19 @@ class NmeaParserTest {
         assertEquals(123L, fix.receivedNanos)
     }
 
+    @Test fun acceptsXgps160ChecksumThatSkipsLeadingG() {
+        // The XGPS160 XORs 'GP'-style sentences with the leading 'G' skipped.
+        val body = "GPRMC,131058.800,A,6100.1624,N,02425.1196,E,20.0,185.5,010126,,,A"
+        val quirky = "$" + body + "*" + "%02X".format(body.drop(1).fold(0) { sum, c -> sum xor c.code })
+        assertTrue(NmeaParser.parse(quirky, 0) is NmeaEvent.Fix)
+        // A GN-talkered sentence still needs the standard checksum.
+        val gn = sentence("GNRMC,000000.1,A,0000.0000,N,00000.0000,E,0.0,,,")
+        assertTrue(NmeaParser.parse(gn, 0) is NmeaEvent.Fix)
+        val gnBody = gn.substring(1, gn.lastIndexOf('*'))
+        val gnSkipG = "$" + gnBody + "*" + "%02X".format(gnBody.drop(1).fold(0) { s, c -> s xor c.code })
+        assertTrue(NmeaParser.parse(gnSkipG, 0) is NmeaEvent.Invalid)
+    }
+
     @Test fun rejectsCorruptNoFixAndOutOfRangeCoordinates() {
         val good = sentence("GNRMC,000000.1,A,0000.0000,N,00000.0000,E,0.0,,,")
         assertTrue(NmeaParser.parse(good.dropLast(2) + "00", 0) is NmeaEvent.Invalid)

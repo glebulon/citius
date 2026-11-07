@@ -43,7 +43,9 @@ data class Course(
     val finish: TimingLine,
     val bufferMeters: Double = 3.048,
     val staging: GeoPoint? = null,
-    val stagingRadiusMeters: Double = 10.0
+    val stagingRadiusMeters: Double = 10.0,
+    /** Optional split gates stored with the track; sectors are computed between consecutive gates. */
+    val sectors: List<TimingLine> = emptyList()
 ) {
     init {
         require(stagingRadiusMeters.isFinite() && stagingRadiusMeters in 1.0..100.0) {
@@ -181,6 +183,12 @@ class AutocrossTiming(
     private var hasPrev = false
 
     private var timingStartUtc = 0.0
+    /**
+     * After a staged run begins, the car must leave the staging circle before
+     * it can re-stage — otherwise a car parked in staging after an abort or a
+     * finished run would instantly open the next run on the very next fix.
+     */
+    private var stagingLatch = false
 
     /** Drops the trajectory anchor only; the next fix re-anchors and cannot trigger a gate. */
     fun breakContinuity() {
@@ -190,6 +198,7 @@ class AutocrossTiming(
     fun disarm() {
         state = State.ARMED
         hasPrev = false
+        stagingLatch = false
     }
 
     /** Start recording while waiting in staging; the timer still waits for the start gate. */
@@ -197,6 +206,7 @@ class AutocrossTiming(
         if (state != State.ARMED || !utcSeconds.isFinite()) return null
         runIndex++
         state = State.RECORDING_PRE_START
+        stagingLatch = true
         return AutoEvent.RecordingStarted(runIndex, utcSeconds, receivedNanos)
     }
 
@@ -230,7 +240,9 @@ class AutocrossTiming(
         val p = project(GeoPoint(fix.latitude, fix.longitude))
         course.staging?.let { staging ->
             val s = project(staging)
-            if (state == State.ARMED && kotlin.math.hypot(p[0] - s[0], p[1] - s[1]) <= course.stagingRadiusMeters) {
+            val inside = kotlin.math.hypot(p[0] - s[0], p[1] - s[1]) <= course.stagingRadiusMeters
+            if (!inside) stagingLatch = false
+            if (state == State.ARMED && inside && !stagingLatch) {
                 anchor(p[0], p[1])
                 return listOfNotNull(stage(lastUtcSec, fix.receivedNanos))
             }
