@@ -1,0 +1,31 @@
+{
+  "name": "@citius/alignment",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Telemetry parsing, clock alignment and corrected GPX/FIT/CSV exports.",
+  "type": "module",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p web/tsconfig.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p web/tsconfig.json",
+    "test:browser": "node test/browser/check.mjs",
+    "test": "node --test \"test/*.test.ts\"",
+    "sync": "node src/cli.ts sync",
+    "inspect": "node src/cli.ts inspect"
+  },
+  "dependencies": {
+    "@garmin/fitsdk": "^21.221.0",
+    "fast-xml-parser": "^5.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "playwright-core": "^1.65.0",
+    "prettier": "^3.9.10",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.6"
+  }
+}

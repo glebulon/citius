@@ -1,0 +1,421 @@
+import { Encoder, Profile } from "@garmin/fitsdk";
+import {
+  recorded,
+  sampleRows,
+  type ExportFormat,
+  type ExportSettings,
+  type Log,
+} from "./model.ts";
+const encoder = new TextEncoder();
+const esc = (s: string) =>
+  s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+export function report(
+  log: Log,
+  settings: ExportSettings,
+  format: ExportFormat,
+) {
+  return {
+    version: 1,
+    format,
+    input: log.name,
+    video: settings.videoName,
+    appliedOffsetSeconds: settings.offset,
+    alignmentSource: settings.source,
+    alignmentEvidence: settings.alignmentEvidence ?? null,
+    cameraClockCalibrations: log.cameraCalibrations ?? [],
+    editorCorrection: settings.editorCorrection ?? null,
+    timingAccuracy: "Repeated calculations are deterministic. Motion matching and command acknowledgements do not establish frame-accurate camera/GNSS synchronization; that requires a valid measured link between the camera and telemetry clocks. A user editor adjustment is recording-specific, not a hardware-clock calibration.",
+    exportVideoStartUtc:
+      settings.referenceUtcMs == null
+        ? null
+        : new Date(settings.referenceUtcMs).toISOString(),
+    sourceStartUtc:
+      log.startUtcMs == null ? null : new Date(log.startUtcMs).toISOString(),
+    precision: log.precision,
+    channels: log.channels
+      .filter((c) => !c.id.startsWith("derived."))
+      .map((c) => ({ id: c.id, unit: c.unit, samples: c.times.length })),
+    warnings: log.warnings,
+    videoDuration: settings.videoDuration ?? null,
+    csvLayout: format === "csv" ? "RaceRender" : null,
+    csvAccelerationFields: format === "csv" ? {
+      X: {channel:"accel.longitudinal",meaning:"Forward acceleration / braking",readableAlias:"Acceleration / braking (g)",unit:"g"},
+      Y: {channel:"accel.lateral",meaning:"Side-to-side cornering acceleration",readableAlias:"Cornering acceleration (g)",unit:"g"},
+    } : null,
+    csvSpeedUnit: settings.speedUnit ?? "mph",
+    exportedChannels: measured(log, settings).map(c => ({ id: c.id, samples: c.times.length })),
+    gpsContinuity: gpsContinuity(log, settings),
+    editorSupport: {
+      gpxAcceleration: "Citius extension only. Insta360 Studio did not display these fields in the user's import test. GPX is a GPS-track export, not a verified Studio acceleration export.",
+      fitAcceleration: "Native calibrated X/Y fields in g. Verified with Garmin's decoder; Insta360 Studio display is not verified.",
+      displayUnits: "Controlled by the destination dashboard, not GPX/FIT numeric units. Insta360 Studio uses measureUnit=british for Imperial.",
+    },
+    acceleration: "Recorded acceleration; Citius GPS acceleration is GPS-derived, not an IMU measurement. FIT maps longitudinal to X and lateral to Y in g; Z remains absent. GPX acceleration uses Citius extensions and may be ignored by editors.",
+    units: "GPX/FIT speed remains m/s as required by their formats. Select imperial/statute units in the destination editor; FIT includes a statute display preference.",
+    rule: "export UTC = video start UTC + telemetry time − offset; CSV Time = telemetry time − offset",
+    compatibility:
+      "Only imported measurements are exported. No resampling or held values. Destination support for extensions and developer fields varies; validate in your editor.",
+  };
+}
+export function exportLog(
+  log: Log,
+  settings: ExportSettings,
+  format: ExportFormat,
+): { bytes: Uint8Array; report: ReturnType<typeof report> } {
+  if (!Number.isFinite(settings.offset))
+    throw new Error("Enter a valid offset.");
+  if (
+    format !== "csv" &&
+    (settings.referenceUtcMs == null ||
+      !Number.isFinite(settings.referenceUtcMs))
+  )
+    throw new Error(
+      "GPX/FIT needs the UTC time your editor associates with video frame zero. Enter an export clock or choose video-relative CSV.",
+    );
+  if (!log.channels.length) throw new Error("Import telemetry first.");
+  if (settings.videoDuration != null && (!Number.isFinite(settings.videoDuration) || settings.videoDuration <= 0))
+    throw new Error("Video duration must be a positive number.");
+  if (!measured(log, settings).some(c => c.times.length))
+    throw new Error("No measurements overlap the video's time window. Check the offset.");
+  const bytes =
+    format === "fit"
+      ? fit(log, settings)
+      : encoder.encode(
+          format === "gpx" ? gpx(log, settings) : csv(log, settings),
+        );
+  return { bytes, report: report(log, settings, format) };
+}
+const epoch = (t: number, s: ExportSettings) =>
+  (s.referenceUtcMs ?? NaN) + (t - s.offset) * 1000;
+const measured = (log: Log, s: ExportSettings) =>
+  log.channels.filter((c) => !c.id.startsWith("derived.")).map(c => {
+    if (s.videoDuration == null) return c;
+    const keep = c.times.flatMap((t, i) => t >= s.offset && t <= s.offset + s.videoDuration! ? [i] : []);
+    return { ...c, times: keep.map(i => c.times[i]), values: keep.map(i => c.values[i]) };
+  });
+/** Recorded gaps remain visible as time intervals, without inventing receiver loss.
+ * A sparse time interval is not itself an explicit end/start of a GPS track.
+ */
+export function gpsContinuity(log: Log, s: ExportSettings) {
+  const lat = measured(log, s).find(c => c.id === "gps.latitude");
+  const gaps = lat ? lat.times.slice(1).flatMap((t,i) => {
+    const from = lat.times[i], duration = t-from;
+    return duration > lat.maxGap ? [{fromTelemetrySeconds:from,toTelemetrySeconds:t,fromVideoSeconds:from-s.offset,toVideoSeconds:t-s.offset,durationSeconds:duration}] : [];
+  }) : [];
+  const span = lat && lat.times.length > 1 ? lat.times.at(-1)!-lat.times[0] : 0;
+  return {
+    samples:lat?.times.length ?? 0,
+    observedRateHz: span > 0 ? (lat!.times.length-1)/span : null,
+    gapThresholdSeconds:lat?.maxGap ?? null,
+    gapCount:gaps.length,
+    largestGapSeconds:gaps.reduce((max,gap)=>Math.max(max,gap.durationSeconds),0),
+    explicitTrackBreaks:lat?.breaks.filter(t=>s.videoDuration==null || (t>=s.offset && t<=s.offset+s.videoDuration)).length ?? 0,
+    gaps,
+    interpretation:"Intervals without recorded fixes. This log alone cannot distinguish receiver loss, transport loss, and capture loss. Inferred gaps do not create GPX track segments; explicit source track breaks do. No samples are added or held.",
+  };
+}
+function gpx(log: Log, s: ExportSettings): string {
+  const channels = measured(log, s),
+    lat = channels.find((c) => c.id === "gps.latitude"),
+    lon = channels.find((c) => c.id === "gps.longitude");
+  if (!lat || !lon)
+    throw new Error(
+      "GPX needs recorded GPS positions. Choose FIT or CSV for sensor-only data.",
+    );
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="Citius Align" xmlns="http://www.topografix.com/GPX/1/1" xmlns:citius="urn:citius:telemetry:1" xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v2"><metadata><name>${esc(s.videoName)}</name><time>${new Date(s.referenceUtcMs!).toISOString()}</time></metadata><trk><name>${esc(log.name)}</name><trkseg>`,
+  ];
+  let previous: number | null = null,
+    count = 0;
+  let ordinal = 0;
+  for (let i = 0; i < lat.times.length; i++) {
+    const t = lat.times[i];
+    ordinal = i > 0 && lat.times[i - 1] === t ? ordinal + 1 : 0;
+    const b = recorded(lon, t, ordinal);
+    if (b == null) continue;
+    if (previous != null && lat.breaks.some(start => start > previous! && start <= t))
+      lines.push("</trkseg><trkseg>");
+    previous = t;
+    lines.push(`<trkpt lat="${lat.values[i]}" lon="${b}">`);
+    const altitude = recorded(
+      channels.find((c) => c.id === "gps.altitude"),
+      t,
+      ordinal,
+    );
+    if (altitude != null) lines.push(`<ele>${altitude}</ele>`);
+    lines.push(
+      `<time>${new Date(Math.round(epoch(t, s))).toISOString()}</time><extensions>`,
+    );
+    for (const [id, tag] of [
+      ["gps.speed", "speed"],
+      ["gps.heading", "course"],
+      ["accel.lateral", "accel_lateral_mps2"],
+      ["accel.longitudinal", "accel_longitudinal_mps2"],
+    ] as const) {
+      const v = recorded(
+        channels.find((c) => c.id === id),
+        t,
+        ordinal,
+      );
+      if (v != null) lines.push(`<citius:${tag}>${v}</citius:${tag}>`);
+    }
+    const speed = recorded(channels.find(c => c.id === "gps.speed"), t, ordinal),
+      heading = recorded(channels.find(c => c.id === "gps.heading"), t, ordinal);
+    if (speed != null || heading != null) {
+      lines.push("<gpxtpx:TrackPointExtension>");
+      if (speed != null) lines.push(`<gpxtpx:speed>${speed}</gpxtpx:speed>`);
+      if (heading != null) lines.push(`<gpxtpx:course>${heading}</gpxtpx:course>`);
+      lines.push("</gpxtpx:TrackPointExtension>");
+    }
+    lines.push("</extensions></trkpt>");
+    count++;
+  }
+  if (!count)
+    throw new Error("GPX needs matching latitude and longitude timestamps.");
+  lines.push("</trkseg></trk><extensions>");
+  const continuity = gpsContinuity(log, s);
+  if (continuity.gaps.length) {
+    lines.push(`<citius:gaps threshold_seconds="${continuity.gapThresholdSeconds}">`);
+    for (const gap of continuity.gaps)
+      lines.push(`<citius:gap from="${new Date(Math.round(epoch(gap.fromTelemetrySeconds,s))).toISOString()}" to="${new Date(Math.round(epoch(gap.toTelemetrySeconds,s))).toISOString()}" duration_seconds="${gap.durationSeconds}"/>`);
+    lines.push("</citius:gaps>");
+  }
+  lines.push("<citius:channels>");
+  for (const c of channels) {
+    lines.push(`<citius:channel id="${esc(c.id)}" unit="${esc(c.unit)}">`);
+    c.times.forEach((t, i) =>
+      lines.push(
+        `<citius:sample time="${new Date(Math.round(epoch(t, s))).toISOString()}" value="${c.values[i]}"/>`,
+      ),
+    );
+    lines.push("</citius:channel>");
+  }
+  lines.push("</citius:channels></extensions></gpx>");
+  return lines.join("\n");
+}
+function csv(log: Log, s: ExportSettings): string {
+  const channels = measured(log, s),
+    rows = sampleRows(channels);
+  const cell = (v: string) =>
+    /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  const names: Record<string, string> = {
+    "gps.latitude": "Latitude",
+    "gps.longitude": "Longitude",
+    "gps.altitude": "Altitude",
+    "gps.speed": s.speedUnit === "m/s" ? "Speed (m/s)" : "MPH",
+    "gps.heading": "Heading",
+    "accel.longitudinal": "X",
+    "accel.lateral": "Y",
+  };
+  // RaceRender's documented native layout. Custom names such as gps.heading or
+  // accel.lateral are not recognized as direction or G-force channels.
+  const header = (c: (typeof channels)[number]): string => {
+    if (names[c.id]) return names[c.id];
+    const suffix = c.id.startsWith("obd.") ? " *OBD" : "";
+    if (c.unit === "m/s") return `${s.speedUnit === "m/s" ? "Speed (m/s)" : "MPH"}${suffix}`;
+    if (c.id.startsWith("obd.")) {
+      const name = c.id.slice(4).replace(/[_.-]+/g, " ");
+      if (["rpm", "engine rpm", "engine speed"].includes(name) && c.unit === "rpm") return "RPM *OBD";
+      if (["throttle", "throttle position"].includes(name) && c.unit === "%") return "Throttle *OBD";
+      if (["gear", "current gear"].includes(name)) return "Gear *OBD";
+    }
+    return `${c.id}${c.unit ? ` (${c.unit})` : ""}${suffix}`;
+  };
+  const hasGPS = channels.some(c => c.id.startsWith("gps.")),
+    hasOBD = channels.some(c => c.id.startsWith("obd."));
+  // Retain standard X/Y for automatic G-force mapping and provide readable
+  // aliases for RaceRender's field picker. Both expose the very same samples.
+  const columns = channels.flatMap(c => [
+    {channel:c,title:header(c)},
+    ...(c.id === "accel.longitudinal" ? [{channel:c,title:"Acceleration / braking (g)"}] : []),
+    ...(c.id === "accel.lateral" ? [{channel:c,title:"Cornering acceleration (g)"}] : []),
+  ]);
+  const update = (prefix: string, t: number, ordinal: number) =>
+    channels.some(c => c.id.startsWith(prefix) && recorded(c, t, ordinal) != null) ? "1" : "0";
+  return (
+    "# RaceRender Data\r\n" +
+    "# Time = seconds since video frame 0\r\n" +
+    "# Acceleration (g): X = forward acceleration / braking; Y = side-to-side cornering\r\n" +
+    [
+      ["Time", ...(hasGPS ? ["GPS_Update"] : []), ...(hasOBD ? ["OBD_Update"] : []), ...columns.map(c=>c.title)],
+      ...rows.map(({ t, ordinal }) => [
+        (t - s.offset).toFixed(9),
+        ...(hasGPS ? [update("gps.", t, ordinal)] : []),
+        ...(hasOBD ? [update("obd.", t, ordinal)] : []),
+        ...columns.map(({channel:c}) => {
+          const v = recorded(c, t, ordinal);
+          if (v == null) return "";
+          if (c.id === "accel.longitudinal" || c.id === "accel.lateral") return String(v / 9.80665);
+          return String(c.unit === "m/s" && s.speedUnit !== "m/s" ? v / 0.44704 : v);
+        }),
+      ]),
+    ]
+      .map((row) => row.map(cell).join(","))
+      .join("\r\n") + "\r\n"
+  );
+}
+function fit(log: Log, s: ExportSettings): Uint8Array {
+  const channels = measured(log, s);
+  if (channels.length > 80)
+    throw new Error(
+      "FIT export supports up to 80 imported channels. Choose CSV to keep a larger set.",
+    );
+  const rows = sampleRows(channels),
+    times = rows.map((r) => r.t);
+  if (!times.length) throw new Error("No timed samples to export.");
+  const startMs = s.videoDuration == null ? epoch(times[0], s) : s.referenceUtcMs!,
+    endMs = epoch(times.at(-1)!, s);
+  if (startMs < Date.UTC(1990, 0, 1) || endMs >= Date.UTC(2126, 0, 1))
+    throw new Error("FIT needs an export clock between 1990 and 2125.");
+  const enc = new Encoder();
+  // SDK Mesg exposes only common fields; message-specific fields are runtime profile-driven.
+  const write = (id: number, mesg: Record<string, unknown>) =>
+    enc.onMesg(id, mesg as Parameters<Encoder["onMesg"]>[1]);
+  const stamp = (ms: number) => new Date(Math.floor(ms / 1000) * 1000);
+  write(Profile.MesgNum.FILE_ID, {
+    type: "activity",
+    manufacturer: "development",
+    product: 1,
+    timeCreated: stamp(startMs),
+  });
+  write(Profile.MesgNum.USER_PROFILE, { speedSetting: "statute", distSetting: "statute" });
+  const developer = {
+    developerDataIndex: 0,
+    applicationId: [...encoder.encode("citius-align-web")],
+  };
+  write(Profile.MesgNum.DEVELOPER_DATA_ID, developer);
+  const fields = [
+    ["citius_time_ms", "ms"],
+    ["video_time_s", "s"],
+    ["citius_segment_start", ""],
+    ...channels.map((c) => [c.id, c.unit]),
+  ];
+  fields.forEach(([fieldName, units], i) => {
+    if (encoder.encode(fieldName).length > 240)
+      throw new Error("A FIT channel name is too long. Choose CSV.");
+    const desc = {
+      developerDataIndex: 0,
+      fieldDefinitionNumber: i,
+      fitBaseTypeId: 0x89,
+      fieldName,
+      units,
+      nativeMesgNum: Profile.MesgNum.RECORD,
+    };
+    enc.addDeveloperField(i, developer, desc);
+    write(Profile.MesgNum.FIELD_DESCRIPTION, desc);
+  });
+  write(Profile.MesgNum.EVENT, {
+    timestamp: stamp(startMs),
+    event: "timer",
+    eventType: "start",
+  });
+  if (s.videoDuration != null) {
+    const zeroMs = Math.round(s.referenceUtcMs!);
+    write(Profile.MesgNum.VIDEO_FRAME, {
+      timestamp: stamp(zeroMs), timestampMs: zeroMs % 1000, frameNumber: 0,
+    });
+  }
+  const byId = new Map(channels.map((c) => [c.id, c])),
+    breaks = new Set(channels.flatMap((c) => c.breaks));
+  for (const { t, ordinal } of rows) {
+    const exactMs = epoch(t, s),
+      ms = Math.round(exactMs),
+      fraction = ((ms % 1000) + 1000) % 1000;
+    const developerFields: Record<number, number> = {
+      0: exactMs,
+      1: t - s.offset,
+    };
+    if (ordinal === 0 && breaks.has(t)) developerFields[2] = 1;
+    channels.forEach((c, i) => {
+      const v = recorded(c, t, ordinal);
+      if (v != null) developerFields[i + 3] = v;
+    });
+    const native: Record<string, number | Date | Record<number, number>> = {
+      timestamp: stamp(ms),
+      time128: Math.min(127, Math.round((fraction / 1000) * 128)) / 128,
+      developerFields,
+    };
+    const lat = recorded(byId.get("gps.latitude"), t, ordinal),
+      lon = recorded(byId.get("gps.longitude"), t, ordinal);
+    if (lat != null) native.positionLat = Math.round((lat * 2 ** 31) / 180);
+    if (lon != null)
+      native.positionLong = Math.round(
+        ((lon === 180 ? -180 : lon) * 2 ** 31) / 180,
+      );
+    for (const [id, key] of [
+      ["gps.speed", "enhancedSpeed"],
+      ["gps.altitude", "enhancedAltitude"],
+      ["fitness.heart_rate", "heartRate"],
+      ["fitness.cadence", "cadence"],
+      ["fitness.power", "power"],
+    ] as const) {
+      const v = recorded(byId.get(id), t, ordinal);
+      if (v != null) native[key] = v;
+    }
+    // Older video editors read the legacy speed/altitude fields rather than enhanced fields.
+    if (typeof native.enhancedSpeed === "number" && native.enhancedSpeed < 65.535)
+      native.speed = native.enhancedSpeed;
+    if (typeof native.enhancedAltitude === "number" && native.enhancedAltitude >= -500 && native.enhancedAltitude < 12606.8)
+      native.altitude = native.enhancedAltitude;
+    write(Profile.MesgNum.RECORD, native);
+    if (lat != null && lon != null)
+      write(Profile.MesgNum.GPS_METADATA, {
+        timestamp: stamp(ms),
+        timestampMs: fraction,
+        positionLat: native.positionLat as number,
+        positionLong: native.positionLong as number,
+        utcTimestamp: stamp(ms),
+        ...(native.enhancedSpeed == null ? {} : { enhancedSpeed: native.enhancedSpeed }),
+        ...(native.enhancedAltitude == null ? {} : { enhancedAltitude: native.enhancedAltitude }),
+        ...(recorded(byId.get("gps.heading"), t, ordinal) == null ? {} : { heading: recorded(byId.get("gps.heading"), t, ordinal) }),
+      });
+    const longitudinal = recorded(byId.get("accel.longitudinal"), t, ordinal),
+      lateral = recorded(byId.get("accel.lateral"), t, ordinal);
+    if (longitudinal != null || lateral != null)
+      write(Profile.MesgNum.ACCELEROMETER_DATA, {
+        timestamp: stamp(ms), timestampMs: fraction, sampleTimeOffset: [0],
+        ...(longitudinal == null ? {} : { calibratedAccelX: [longitudinal / 9.80665] }),
+        ...(lateral == null ? {} : { calibratedAccelY: [lateral / 9.80665] }),
+      });
+  }
+  write(Profile.MesgNum.EVENT, {
+    timestamp: stamp(endMs),
+    event: "timer",
+    eventType: "stopAll",
+  });
+  const summary = {
+    timestamp: stamp(endMs),
+    startTime: stamp(startMs),
+    totalElapsedTime: (endMs - startMs) / 1000,
+    totalTimerTime: (endMs - startMs) / 1000,
+  };
+  write(Profile.MesgNum.LAP, {
+    ...summary,
+    messageIndex: 0,
+    event: "lap",
+    eventType: "stop",
+  });
+  write(Profile.MesgNum.SESSION, {
+    ...summary,
+    sport: "generic",
+    subSport: "generic",
+    firstLapIndex: 0,
+    numLaps: 1,
+    event: "session",
+    eventType: "stop",
+  });
+  write(Profile.MesgNum.ACTIVITY, {
+    timestamp: stamp(endMs),
+    totalTimerTime: (endMs - startMs) / 1000,
+    numSessions: 1,
+    type: "manual",
+    event: "activity",
+    eventType: "stop",
+  });
+  return enc.close();
+}

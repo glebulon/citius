@@ -52,24 +52,25 @@ Tap **EXPORT / EMAIL** in the app header after stopping a session to share the
 unified `<session>.csv` via Android's share sheet — one file, no format
 choice: the CSV carries every channel plus the clock references the PC needs.
 Downstream formats (RaceRender CSV, GPX, synced CSV) are produced on the PC by
-the citius overlay tool, which also needs the video file to compute sync.
+the Citius Align web tool (`citius-align/`), which also needs the video file to
+compute sync.
 
 Every row has `elapsed_ns`, the phone's monotonic `elapsedRealtimeNanos`
 clock, which all files share. `phone_utc_ms` is derived from the single anchor
 in `session.txt`, so it does not jump if the phone changes its clock. Camera
 call timestamps show when the phone called the SDK. They are **not** when the
 first video frame was captured — instead the log carries two clock
-references so the overlay can align video exactly:
+references so Citius Align can align video exactly:
 
 - `camera_clock` rows (and `clock.csv` kind `camera`) record probes of the
   camera's media clock via `fetchMediaTime`, bracketed by phone timestamps
   with the round-trip time in `probe_rtt_ms`; five run right after recording
   starts, one every ~10 s while recording, five right before stopping. The
-  video's first-frame timestamp is read from the MP4 trailer, so the overlay
+  video's first-frame timestamp is read from the MP4 trailer, so the tool
   maps it onto `elapsed_ns` — no manual offset needed.
 - `gnss_clock` rows (and `clock.csv` kind `gnss`) pair each phone-GPS fix's
   `elapsedRealtimeNanos` with the receiver's own UTC (`gnss_utc_ms`) and its
-  reported `clock_uncertainty_ms`. That lets the overlay retime GPS samples
+  reported `clock_uncertainty_ms`. That lets the tool retime GPS samples
   from Bluetooth arrival time (which lags and jitters) to true GNSS time.
 
 Both are written only to the unified CSV and `clock.csv`, never to the FIT
@@ -204,6 +205,8 @@ app/src/main/java/com/citius/
   CameraReconciler.kt    single-flight camera desired-state reconciler
 app/src/main/assets/map.html
 docs/                    roadmap and hardware measurements
+citius-align/            Citius Align web app: video/telemetry alignment and
+                         corrected GPX/FIT/CSV exports (see citius-align/README.md)
 ```
 
 [obd-pids]: https://en.wikipedia.org/wiki/OBD-II_PIDs
