@@ -19,9 +19,16 @@ export function buildFitExport(ctx: ExportContext): { content: Uint8Array; note:
   const encoder = new Encoder();
   encoder.onMesg(Profile.MesgNum.FILE_ID, {
     type: 'activity',
-    manufacturer: 'development',
-    product: 1,
+    manufacturer: 'garmin',
+    product: 2909, // VIRB Ultra 30: G-Metrix tools gate accel channels on a camera source
     timeCreated: start,
+  });
+  encoder.onMesg(Profile.MesgNum.DEVICE_INFO, {
+    timestamp: start,
+    manufacturer: 'garmin',
+    product: 2909,
+    serialNumber: 1,
+    deviceIndex: 'creator',
   });
   const developer = { developerDataIndex: 0, applicationId: [...Buffer.from('citius-overlay01')] };
   encoder.onMesg(Profile.MesgNum.DEVELOPER_DATA_ID, developer);
@@ -123,8 +130,8 @@ export function buildFitExport(ctx: ExportContext): { content: Uint8Array; note:
         timestamp: timestamp(point.timeMs),
         timestampMs: ms,
         sampleTimeOffset: [0],
-        ...(point.accelLongitudinalG == null ? {} : { calibratedAccelX: [point.accelLongitudinalG] }),
-        ...(point.accelLateralG == null ? {} : { calibratedAccelY: [point.accelLateralG] }),
+        ...(point.accelLongitudinalG == null ? {} : { accelX: [Math.round(point.accelLongitudinalG * 1000)], calibratedAccelX: [point.accelLongitudinalG] }),
+        ...(point.accelLateralG == null ? {} : { accelY: [Math.round(point.accelLateralG * 1000)], calibratedAccelY: [point.accelLateralG] }),
       });
   }
   encoder.onMesg(Profile.MesgNum.EVENT, { timestamp: end, event: 'timer', eventType: 'stopAll' });

@@ -128,7 +128,7 @@ function gpx(log: Log, s: ExportSettings): string {
       "GPX needs recorded GPS positions. Choose FIT or CSV for sensor-only data.",
     );
   const lines = [
-    `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="Citius Align" xmlns="http://www.topografix.com/GPX/1/1" xmlns:citius="urn:citius:telemetry:1" xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v2"><metadata><name>${esc(s.videoName)}</name><time>${new Date(s.referenceUtcMs!).toISOString()}</time></metadata><trk><name>${esc(log.name)}</name><trkseg>`,
+    `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="Citius Align" xmlns="http://www.topografix.com/GPX/1/1" xmlns:citius="urn:citius:telemetry:1" xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v2" xmlns:gpxacc="http://www.garmin.com/xmlschemas/AccelerationExtension/v1"><metadata><name>${esc(s.videoName)}</name><time>${new Date(s.referenceUtcMs!).toISOString()}</time></metadata><trk><name>${esc(log.name)}</name><trkseg>`,
   ];
   let previous: number | null = null,
     count = 0;
@@ -163,6 +163,11 @@ function gpx(log: Log, s: ExportSettings): string {
         ordinal,
       );
       if (v != null) lines.push(`<citius:${tag}>${v}</citius:${tag}>`);
+    }
+    const lonG = recorded(channels.find(c => c.id === "accel.longitudinal"), t, ordinal),
+      latG = recorded(channels.find(c => c.id === "accel.lateral"), t, ordinal);
+    if (lonG != null || latG != null) {
+      lines.push(`<gpxacc:AccelerationExtension><gpxacc:accel offset="0" x="${lonG ?? 0}" y="${latG ?? 0}" z="1"/></gpxacc:AccelerationExtension>`);
     }
     const speed = recorded(channels.find(c => c.id === "gps.speed"), t, ordinal),
       heading = recorded(channels.find(c => c.id === "gps.heading"), t, ordinal);
@@ -279,9 +284,16 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
   const stamp = (ms: number) => new Date(Math.floor(ms / 1000) * 1000);
   write(Profile.MesgNum.FILE_ID, {
     type: "activity",
-    manufacturer: "development",
-    product: 1,
+    manufacturer: "garmin",
+    product: 2909, // VIRB Ultra 30: G-Metrix tools gate accel channels on a camera source
     timeCreated: stamp(startMs),
+  });
+  write(Profile.MesgNum.DEVICE_INFO, {
+    timestamp: stamp(startMs),
+    manufacturer: "garmin",
+    product: 2909,
+    serialNumber: 1,
+    deviceIndex: "creator",
   });
   write(Profile.MesgNum.USER_PROFILE, { speedSetting: "statute", distSetting: "statute" });
   const developer = {
@@ -379,6 +391,8 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
     if (longitudinal != null || lateral != null)
       write(Profile.MesgNum.ACCELEROMETER_DATA, {
         timestamp: stamp(ms), timestampMs: fraction, sampleTimeOffset: [0],
+        ...(longitudinal == null ? {} : { calibratedAccelX: [longitudinal] }),
+        ...(lateral == null ? {} : { calibratedAccelY: [lateral] }),
         ...(longitudinal == null ? {} : { calibratedAccelX: [longitudinal / 9.80665] }),
         ...(lateral == null ? {} : { calibratedAccelY: [lateral / 9.80665] }),
       });
