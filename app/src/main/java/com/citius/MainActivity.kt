@@ -868,7 +868,10 @@ class MainActivity : Activity() {
             { line, received ->
                 session?.nmea(received, line)
                 NmeaParser.parse(line, received)?.let { handleGpsEvent(client, it) }
-            }
+            },
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+                { before, after, bytes, count -> session?.gpsBytes(before, after, bytes, count) }
+            else null
         )
         gpsClient = client
         gpsButton.text = "DISCONNECT GPS"

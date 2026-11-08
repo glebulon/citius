@@ -77,9 +77,11 @@ checksums.
 Talker IDs are `GP`/`GL` style: `GPGGA`, `GPRMC`, `GPGSA`, `GNGSA`, `GLGSA`,
 `GPGSV`, `GLGSV`, `GPVTG`, `GPGLL`, plus proprietary `$GPPWR` (battery ADC,
 charging flag, refresh-rate field, fw version) and `$XGPS,...` replies.
-Newer models (DashPro/XGPS170+, parser mode 1) use `GN` talker IDs and
-standard checksums; the 160's checksum is verified with the first char `'G'`
-skipped for `GP`-style sentences.
+Correction from the November 7 package reinspection: the alternate checksum
+method initializes its accumulator to `'G'` before looping from index 1.
+For GP sentences this is standard XOR including the leading G, not a
+G-omission checksum. All 593 sentences in the new stationary external-GPS
+baseline pass standard XOR. See `gps-app-comparison.md` for evidence.
 
 The app derives: lat/lon/speed/course from RMC; fix type + sats + DOP from
 GSA; satellite az/el/SNR from GSV; altitude + fix quality from GGA; battery

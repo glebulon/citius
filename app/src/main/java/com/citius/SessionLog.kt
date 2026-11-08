@@ -87,6 +87,7 @@ class SessionLog private constructor(
 
     private enum class Table(val file: String, val header: String) {
         NMEA("nmea.csv", "elapsed_ns,phone_utc_ms,sentence"),
+        GPS_BYTES("gps-bytes.csv", "before_elapsed_ns,after_elapsed_ns,count,hex"),
         GPS("gps.csv", "elapsed_ns,phone_utc_ms,gps_utc,latitude,longitude,speed_kmh,$ACCEL_COLUMNS"),
         OBD("obd.csv", "elapsed_ns,phone_utc_ms,pid,channel,value,unit,latency_ms"),
         CAMERA("camera.csv",
@@ -106,6 +107,7 @@ class SessionLog private constructor(
     private val accelTracker = GpsAccelTracker()
     private var finished = false
     private var lastFlushNs = 0L
+    private var diagnosticBytes = 0
 
     @Volatile var closed = false
         private set
@@ -126,6 +128,24 @@ class SessionLog private constructor(
 
     fun nmea(elapsedNs: Long, sentence: String) =
         append(Table.NMEA, Csv.row(listOf(elapsedNs, utcMs(elapsedNs), sentence)))
+
+    /** Debug-only caller: bounded pre-framing evidence; never feeds telemetry. */
+    @Synchronized
+    fun gpsBytes(before: Long, after: Long, bytes: ByteArray, count: Int) {
+        if (closed || count <= 0 || diagnosticBytes >= 2 * 1024 * 1024) return
+        val saved = bytes.copyOf(count.coerceAtMost(2 * 1024 * 1024 - diagnosticBytes))
+        diagnosticBytes += saved.size
+        enqueue {
+            val digits = "0123456789abcdef"
+            val hex = buildString(saved.size * 2) {
+                for (b in saved) {
+                    val v = b.toInt() and 0xff
+                    append(digits[v ushr 4]); append(digits[v and 15])
+                }
+            }
+            write(Table.GPS_BYTES, Csv.row(listOf(before, after, saved.size, hex)))
+        }
+    }
 
     fun quality(quality: NmeaEvent.Quality) = enqueue {
         latestSatellites = quality.satellites
