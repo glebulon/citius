@@ -208,55 +208,56 @@ function csv(log: Log, s: ExportSettings): string {
     rows = sampleRows(channels);
   const cell = (v: string) =>
     /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  // RaceChrono "format 2" channel names — RaceRender maps these to its gauge
+  // channels by name. *calc = computed channel; *obd = vehicle bus channel.
   const names: Record<string, string> = {
-    "gps.latitude": "Latitude",
-    "gps.longitude": "Longitude",
-    "gps.altitude": "Altitude",
-    "gps.speed": s.speedUnit === "m/s" ? "Speed (m/s)" : "MPH",
-    "gps.heading": "Heading",
-    "accel.longitudinal": "X",
-    "accel.lateral": "Y",
+    "gps.latitude": "Latitude (deg)",
+    "gps.longitude": "Longitude (deg)",
+    "gps.altitude": "Altitude (m)",
+    "gps.speed": "Speed (m/s)",
+    "gps.heading": "Bearing (deg)",
+    "gps.satellites": "Satellites (sats)",
+    "gps.hdop": "Coordinate precision (DOP)",
+    "accel.lateral": "Lateral acceleration (G) *calc",
+    "accel.longitudinal": "Longitudinal acceleration (G) *calc",
   };
-  // RaceRender's documented native layout. Custom names such as gps.heading or
-  // accel.lateral are not recognized as direction or G-force channels.
   const header = (c: (typeof channels)[number]): string => {
     if (names[c.id]) return names[c.id];
-    const suffix = c.id.startsWith("obd.") ? " *OBD" : "";
-    if (c.unit === "m/s") return `${s.speedUnit === "m/s" ? "Speed (m/s)" : "MPH"}${suffix}`;
     if (c.id.startsWith("obd.")) {
       const name = c.id.slice(4).replace(/[_.-]+/g, " ");
-      if (["rpm", "engine rpm", "engine speed"].includes(name) && c.unit === "rpm") return "RPM *OBD";
-      if (["throttle", "throttle position"].includes(name) && c.unit === "%") return "Throttle *OBD";
-      if (["gear", "current gear"].includes(name)) return "Gear *OBD";
+      if (["rpm", "engine rpm", "engine speed"].includes(name) && c.unit === "rpm") return "RPM (rpm) *obd";
+      if (["throttle", "throttle position"].includes(name) && c.unit === "%") return "Accelerator position (%) *obd";
+      if (c.unit === "m/s") return "Speed (m/s) *obd";
+      return `${name}${c.unit ? ` (${c.unit})` : ""} *obd`;
     }
-    return `${c.id}${c.unit ? ` (${c.unit})` : ""}${suffix}`;
+    return `${c.id}${c.unit ? ` (${c.unit})` : ""}`;
   };
-  const hasGPS = channels.some(c => c.id.startsWith("gps.")),
-    hasOBD = channels.some(c => c.id.startsWith("obd."));
-  // Retain standard X/Y for automatic G-force mapping and provide readable
-  // aliases for RaceRender's field picker. Both expose the very same samples.
-  const columns = channels.flatMap(c => [
-    {channel:c,title:header(c)},
-    ...(c.id === "accel.longitudinal" ? [{channel:c,title:"Acceleration / braking (g)"}] : []),
-    ...(c.id === "accel.lateral" ? [{channel:c,title:"Cornering acceleration (g)"}] : []),
-  ]);
-  const update = (prefix: string, t: number, ordinal: number) =>
-    channels.some(c => c.id.startsWith(prefix) && recorded(c, t, ordinal) != null) ? "1" : "0";
+  const epochTime = Number.isFinite(s.referenceUtcMs);
   return (
-    "# RaceRender Data\r\n" +
-    "# Time = seconds since video frame 0\r\n" +
-    "# Acceleration (g): X = forward acceleration / braking; Y = side-to-side cornering\r\n" +
+    "This file is created using Citius Align.\r\n" +
+    'Format,2,"Format 2 = new format with dynamic columns"\r\n' +
+    `Session title,"${log.name.replace(/"/g, '""')}"\r\n` +
+    "Session type,Lap timing\r\n" +
+    `Track name,"${log.name.replace(/"/g, '""')}"\r\n` +
+    "Driver name,\r\n" +
+    "Export scope,Session start\r\n" +
+    `Created,${new Date().toLocaleDateString("en-GB")},${new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}\r\n` +
+    "\r\n" +
+    "Note,\r\n" +
+    "\r\n" +
     [
-      ["Time", ...(hasGPS ? ["GPS_Update"] : []), ...(hasOBD ? ["OBD_Update"] : []), ...columns.map(c=>c.title)],
+      ["Time (s)", "Session fragment #", "Lap #", "Trap name", ...channels.map(header)],
       ...rows.map(({ t, ordinal }) => [
-        (t - s.offset).toFixed(9),
-        ...(hasGPS ? [update("gps.", t, ordinal)] : []),
-        ...(hasOBD ? [update("obd.", t, ordinal)] : []),
-        ...columns.map(({channel:c}) => {
+        epochTime ? (epoch(t, s) / 1000).toFixed(3) : (t - s.offset).toFixed(3),
+        "0",
+        "",
+        "",
+        ...channels.map((c) => {
           const v = recorded(c, t, ordinal);
           if (v == null) return "";
-          if (c.id === "accel.longitudinal" || c.id === "accel.lateral") return String(v / 9.80665);
-          return String(c.unit === "m/s" && s.speedUnit !== "m/s" ? v / 0.44704 : v);
+          if (c.id === "accel.longitudinal" || c.id === "accel.lateral")
+            return (v / 9.80665).toFixed(3);
+          return String(v);
         }),
       ]),
     ]
