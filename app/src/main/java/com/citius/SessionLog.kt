@@ -80,7 +80,6 @@ class SessionLog private constructor(
     private val stem: String,
     private val tablePrefix: String
 ) : Closeable {
-    val fitFile: File = File(dir, "$stem.fit")
     val csvFile: File = File(dir, "$stem.csv")
     /** Phone-camera video for this log (`run-NNN.mp4` inside an autocross session). */
     val videoFile: File = File(dir, "$stem.mp4")
@@ -100,7 +99,6 @@ class SessionLog private constructor(
     // Touched only on the executor thread.
     private val writers = HashMap<Table, BufferedWriter>()
     private var unifiedCsvWriter: BufferedWriter? = null
-    private var fitWriter: FitWriter? = null
     private var latestAltitudeMeters: Double? = null
     private var latestSatellites: Int? = null
     private var latestHdop: Double? = null
@@ -116,7 +114,6 @@ class SessionLog private constructor(
 
     init {
         enqueue {
-            fitWriter = FitWriter(fitFile, start.epochMs)
             unifiedCsvWriter = csvFile.bufferedWriter().apply {
                 write(UNIFIED_CSV_HEADER)
                 write("\n")
@@ -179,8 +176,6 @@ class SessionLog private constructor(
                     ) + accelFields + listOf(null, null, null, null)
                 )
             )
-            fitWriter?.writeGps(fix, utc, alt)
-            fitWriter?.writeAccel(accel, utc)
         }
     }
 
@@ -209,7 +204,6 @@ class SessionLog private constructor(
         }
         enqueue {
             writeUnifiedCsv(unifiedLines)
-            fitWriter?.writeObd(sample, utc)
         }
     }
 
@@ -238,7 +232,6 @@ class SessionLog private constructor(
         )
         enqueue {
             writeUnifiedCsv(unifiedRow)
-            fitWriter?.writeCameraEvent(action, utc, failure == null)
         }
     }
 
@@ -361,7 +354,6 @@ class SessionLog private constructor(
         if (now - lastFlushNs > 1_000_000_000L) {
             writers.values.forEach { it.flush() }
             unifiedCsvWriter?.flush()
-            fitWriter?.flush()
             lastFlushNs = now
         }
     }
@@ -375,8 +367,6 @@ class SessionLog private constructor(
             writers.clear()
             runCatching { unifiedCsvWriter?.close() }
             unifiedCsvWriter = null
-            runCatching { fitWriter?.close() }
-            fitWriter = null
         }
         executor.shutdown()
         executor.awaitTermination(3, TimeUnit.SECONDS)
@@ -395,7 +385,9 @@ class SessionLog private constructor(
         private fun fmt3(value: Double?) = value?.let { String.format(Locale.US, "%.3f", it) }
 
         fun start(root: File, metadata: Map<String, String>, now: PhoneStamp = PhoneStamp.now()): SessionLog {
-            val base = LocalDateTime.ofInstant(Instant.ofEpochMilli(now.epochMs), ZoneId.systemDefault())
+            val track = (metadata["track"] ?: "session").lowercase(Locale.US)
+                .replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "session" }
+            val base = track + "-" + LocalDateTime.ofInstant(Instant.ofEpochMilli(now.epochMs), ZoneId.systemDefault())
                 .format(FOLDER_NAME)
             var dir = File(root, base)
             var suffix = 2
@@ -413,7 +405,7 @@ class SessionLog private constructor(
         fun startRun(dir: File, stem: String, metadata: Map<String, String>, now: PhoneStamp = PhoneStamp.now()): SessionLog {
             check(dir.isDirectory) { "Session folder does not exist: $dir" }
             require(stem.matches(Regex("""[A-Za-z0-9._-]+"""))) { "Bad run stem: $stem" }
-            check(!File(dir, "$stem.fit").exists() && !File(dir, "$stem.csv").exists() &&
+            check(!File(dir, "$stem.csv").exists() &&
                 !File(dir, "$stem.txt").exists()) { "Run $stem already exists in $dir" }
             File(dir, "$stem.txt").writeText(metadataText(metadata, now))
             return SessionLog(dir, now, stem, "$stem-")

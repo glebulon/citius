@@ -79,8 +79,6 @@ class SessionLogTest {
         assertTrue(unified[2].contains(",obd,,,,,,,,,0C,${field.label},1726.0,${field.unit},42.0,,,"))
         assertTrue(unified[3].contains(",camera,,,,,,,,,,,,,,startCapture,ok,"))
 
-        assertTrue(log.fitFile.isFile)
-        assertTrue(log.fitFile.length() > 16)
     }
 
     @Test
@@ -147,9 +145,7 @@ class SessionLogTest {
         log.event("autocross", "timing start (GPS)", 6_100_000_000L)
         log.close()
 
-        assertEquals("run-001.fit", log.fitFile.name)
         assertEquals("run-001.csv", log.csvFile.name)
-        assertTrue(log.fitFile.isFile)
         assertTrue(log.csvFile.isFile)
         assertTrue(File(sessionDir, "run-001.txt").readText().contains("run=run-001"))
         assertEquals(

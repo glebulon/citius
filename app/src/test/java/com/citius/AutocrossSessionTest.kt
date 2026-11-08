@@ -98,21 +98,21 @@ class AutocrossSessionTest {
     @Test
     fun nextRunStemSkipsOrphanedRunFiles() {
         val session = create()
-        File(session.dir, "run-001.fit").writeText("orphan, never committed")
+        File(session.dir, "run-001.csv").writeText("orphan, never committed")
         assertEquals("run-002", session.nextRunStem())
     }
 
     @Test
     fun startRunRefusesExistingStem() {
         val session = create()
-        File(session.dir, "run-001.fit").writeText("existing")
+        File(session.dir, "run-001.csv").writeText("existing")
         try {
             SessionLog.startRun(session.dir, "run-001", emptyMap(), PhoneStamp(1_000_000L, 0L))
             org.junit.Assert.fail("Expected no-overwrite check")
         } catch (expected: IllegalStateException) {
         }
         // The orphan's bytes survive: no truncated or clobbered log.
-        assertEquals("existing", File(session.dir, "run-001.fit").readText())
+        assertEquals("existing", File(session.dir, "run-001.csv").readText())
     }
 
     @Test
@@ -130,7 +130,6 @@ class AutocrossSessionTest {
         assertNull(info.csv)
         assertTrue(info.hasData)
         val names = info.shareable.map { it.name }
-        assertTrue("run-001.fit" in names)
         assertTrue("run-001.csv" in names)
         assertTrue("runs.csv" in names)
         // Internal per-run tables are not shared.
