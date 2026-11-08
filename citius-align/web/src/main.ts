@@ -660,8 +660,11 @@ function download(bytes: BlobPart, name: string, type: string) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-const stem = () =>
-  `${logFile?.name.replace(/\.[^.]+$/, "") ?? "telemetry"}-synced`;
+const baseStem = () => logFile?.name.replace(/\.[^.]+$/, "") ?? "telemetry";
+const stem = (fmt: string) => {
+  const target = fmt === "fit" ? "insta360" : fmt === "gpx" ? "virb" : "racerender";
+  return `${baseStem()}-${target}`;
+};
 async function exportFile(reportOnly = false) {
   if (!log || busy) return;
   busy = true;
@@ -671,7 +674,7 @@ async function exportFile(reportOnly = false) {
     op = ++operation,
     generation = logGeneration,
     vg = videoGeneration,
-    name = stem(),
+    name = stem(chosen),
     token = parsedToken;
   text("export-status", "Preparing your download…");
   updateAvailability();
@@ -730,7 +733,7 @@ el("save-project").onclick = () => {
   };
   download(
     JSON.stringify(project, null, 2),
-    `${stem()}-alignment.json`,
+    `${baseStem()}-alignment.json`,
     "application/json",
   );
 };
