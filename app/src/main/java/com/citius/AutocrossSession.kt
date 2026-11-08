@@ -71,6 +71,18 @@ class AutocrossSession private constructor(val dir: File) {
         }
     }
 
+    /**
+     * Highest `run-NNN` number known — committed rows plus run files on disk
+     * (an orphaned, never-committed run still consumed its stem). Used to seed
+     * run numbering when a session is resumed; 0 when the folder has no runs.
+     */
+    fun highestRunIndex(): Int {
+        val fromFiles = (dir.listFiles() ?: emptyArray())
+            .mapNotNull { RUN_STEM.find(it.name)?.groupValues?.get(1)?.toIntOrNull() }
+            .maxOrNull() ?: 0
+        return maxOf(runs, fromFiles)
+    }
+
     /** Records a finished run under its previously allocated [stem]. */
     fun commitRun(stem: String, record: RunRecord) {
         require(record.stem == stem) { "Run record stem ${record.stem} does not match $stem" }
@@ -116,7 +128,12 @@ class AutocrossSession private constructor(val dir: File) {
 
         /** Creates a new flat session folder under [root]; never collides with an existing name. */
         fun create(root: File, metadata: Map<String, String>, course: Course, now: PhoneStamp = PhoneStamp.now()): AutocrossSession {
-            val base = FOLDER_PREFIX + LocalDateTime.ofInstant(Instant.ofEpochMilli(now.epochMs), ZoneId.systemDefault())
+            // Mirror SessionLog.start: an armed track name joins the folder
+            // name (`autox-devens-20261108-163350`) so exports carry it too.
+            val track = (metadata["track"] ?: "").lowercase(Locale.US)
+                .replace(Regex("[^a-z0-9]+"), "-").trim('-')
+            val base = FOLDER_PREFIX + (if (track.isEmpty()) "" else "$track-") +
+                LocalDateTime.ofInstant(Instant.ofEpochMilli(now.epochMs), ZoneId.systemDefault())
                 .format(FOLDER_NAME)
             var dir = File(root, base)
             var suffix = 2

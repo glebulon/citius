@@ -132,13 +132,15 @@ class AutocrossTiming(
     private val maxGapSeconds: Double = 2.0,
     private val maxGapNanos: Long = 2_000_000_000L,
     private val minReportedSpeedKmh: Double = 0.5,
-    private val maxSpeedMps: Double = 100.0
+    private val maxSpeedMps: Double = 100.0,
+    /** Seed for [runIndex] when resuming a session with runs already on disk. */
+    initialRunIndex: Int = 0
 ) {
     enum class State { ARMED, RECORDING_PRE_START, TIMING, RECORDING_POST_FINISH }
 
     var state = State.ARMED
         private set
-    var runIndex = 0
+    var runIndex = initialRunIndex
         private set
 
     private class Gate(val x: Double, val y: Double, val hx: Double, val hy: Double, val halfWidth: Double)

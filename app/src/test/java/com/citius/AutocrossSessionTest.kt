@@ -32,6 +32,15 @@ class AutocrossSessionTest {
     }
 
     @Test
+    fun trackNameJoinsTheFolderName() {
+        val session = AutocrossSession.create(
+            tmp.root, mapOf("track" to "Devens Lot"), course, PhoneStamp(1_000_000L, 0L))
+        assertTrue(session.dir.name.startsWith("autox-devens-lot-"))
+        // Untracked sessions keep the plain autox-<timestamp> name.
+        assertTrue(create().dir.name.matches(Regex("""autox-\d{8}-\d{6}""")))
+    }
+
+    @Test
     fun sessionFoldersDoNotCollide() {
         val stamp = PhoneStamp(1_000_000L, 0L)
         val first = AutocrossSession.create(tmp.root, emptyMap(), course, stamp)
@@ -93,6 +102,19 @@ class AutocrossSessionTest {
         assertTrue(info.runs != null) // header created at session create
         // Sorting strips the autox- prefix: the newer manual session ranks first.
         assertEquals("20990101-000000", SessionStore.list(tmp.root).first().name)
+    }
+
+    @Test
+    fun highestRunIndexCountsCommittedRowsAndOrphanFiles() {
+        val session = create()
+        assertEquals(0, session.highestRunIndex())
+        session.commitRun("run-001", RunRecord(1, "run-001", 1L, 10.0, 55.5, 45.5, "completed"))
+        assertEquals(1, session.highestRunIndex())
+        // An orphaned, never-committed run file still consumed its stem.
+        File(session.dir, "run-003-gps.csv").writeText("orphan")
+        assertEquals(3, session.highestRunIndex())
+        // A reloaded (resumed) session sees the same high-water mark.
+        assertEquals(3, AutocrossSession.load(session.dir).highestRunIndex())
     }
 
     @Test

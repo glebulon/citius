@@ -79,13 +79,18 @@ object SessionStore {
         )
     }
 
-    /** `name=` key from `course.txt` (autocross) or `<stem>.txt` (manual session). */
+    /**
+     * Display title: `name=` (user rename) from `course.txt` (autocross) or
+     * `<stem>.txt` (manual session), falling back to the `track=` key written
+     * when the session was armed from a saved track.
+     */
     private fun readTitle(dir: File, csv: File?, autocross: Boolean): String? {
         val file = if (autocross) File(dir, AutocrossSession.COURSE_FILE)
             else csv?.let { File(dir, it.nameWithoutExtension + ".txt") }
-        return file?.takeIf { it.isFile }?.readLines()
-            ?.firstOrNull { it.startsWith("name=") }
+        val lines = file?.takeIf { it.isFile }?.readLines() ?: return null
+        fun value(key: String) = lines.firstOrNull { it.startsWith("$key=") }
             ?.substringAfter('=')?.takeIf { it.isNotBlank() }
+        return value("name") ?: value("track")
     }
 
     private val RUN_FILE = Regex("""run-\d{3,}\.(fit|csv)""")

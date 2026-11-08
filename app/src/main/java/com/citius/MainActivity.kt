@@ -48,6 +48,8 @@ class MainActivity : Activity() {
     private val muted = Color.rgb(168, 195, 184)
     private val accent = Color.rgb(232, 112, 69)
     private val good = Color.rgb(183, 232, 169)
+    // Protanopia-safe state color: blue reads clearly where a red/green pair would not.
+    private val blue = Color.rgb(96, 165, 250)
     private val handler = Handler(Looper.getMainLooper())
     private val oxanium by lazy { resources.getFont(R.font.oxanium) }
 
@@ -78,7 +80,9 @@ class MainActivity : Activity() {
     // Autocross
     private var autoEngine: AutocrossTiming? = null
     private var autoSession: AutocrossSession? = null
+    private var autoSessionLabel: String? = null
     private var autoRunIndex = 0
+    private var autoRunStem: String? = null
     private var autoRecordingStartNanos = 0L
     private var autoTimingStartUtc: Double? = null
     private var autoTimingStartNanos = 0L
@@ -109,6 +113,10 @@ class MainActivity : Activity() {
     private lateinit var autocrossButton: Button
     private lateinit var stageButton: Button
     private lateinit var autoStatus: TextView
+    private lateinit var autoPanel: LinearLayout
+    private lateinit var autoTitle: TextView
+    private lateinit var autoTimer: TextView
+    private lateinit var autoDetail: TextView
     private lateinit var logStatus: TextView
     private lateinit var equipStatus: TextView
     private lateinit var gpsButton: Button
@@ -124,6 +132,34 @@ class MainActivity : Activity() {
     private lateinit var phonePreview: TextureView
     private lateinit var obdStatus: TextView
     private lateinit var obdValues: TextView
+
+    private var lapTickActive = false
+    /** Fast (20 Hz) updater for the live run clock while the engine is TIMING. */
+    private val lapTicker = object : Runnable {
+        override fun run() {
+            val engine = autoEngine
+            if (engine == null || engine.state != AutocrossTiming.State.TIMING ||
+                autoTimingStartNanos == 0L) {
+                lapTickActive = false
+                return
+            }
+            autoTimer.text = formatLapTime(
+                SystemClock.elapsedRealtimeNanos() - autoTimingStartNanos)
+            handler.postDelayed(this, 50)
+        }
+    }
+
+    private fun startLapTicker() {
+        if (lapTickActive) return
+        lapTickActive = true
+        handler.post(lapTicker)
+    }
+
+    private fun formatLapTime(nanos: Long): String {
+        val tenths = nanos / 100_000_000L
+        return String.format(Locale.US, "%d:%02d.%d",
+            tenths / 600, tenths / 10 % 60, tenths % 10)
+    }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -176,6 +212,7 @@ class MainActivity : Activity() {
         renderCamera(camera.state)
         renderPhoneCamera(phoneCam.state)
         renderLog()
+        renderAuto()
         handler.postDelayed(tick, 1000)
     }
 
@@ -206,11 +243,16 @@ class MainActivity : Activity() {
     /** Sessions, tracks and race controls — the page seen while driving. */
     private fun buildMainPage(): LinearLayout {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Top 2/3: controls in a scroller. Bottom 1/3: the map. Gate picking
+        // hides the scroller so the map still gets the whole page then.
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(ScrollView(this).apply { addView(content) },
+            LinearLayout.LayoutParams(-1, 0, 2f))
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        page.addView(header, rowHeight(50))
+        content.addView(header, rowHeight(50))
         header.addView(label("Citius", 28, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
         header.addView(actionButton("SETUP").apply {
             background = rounded(panel)
@@ -230,7 +272,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        page.addView(statusRow, rowHeight(36))
+        content.addView(statusRow, rowHeight(36))
         logStatus = label("", 11, muted)
         statusRow.addView(logStatus, LinearLayout.LayoutParams(0, -1, 1f))
         sessionsButton = actionButton("SESSIONS").apply {
@@ -252,7 +294,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        page.addView(autoRow, rowHeight(36))
+        content.addView(autoRow, rowHeight(36))
         autoStatus = label("Autocross: tap AUTOCROSS to arm a session", 11, muted)
         autoStatus.setOnClickListener {
             autoSession?.let { showRunResults(it.dir) }
@@ -269,11 +311,25 @@ class MainActivity : Activity() {
         }
         autoRow.addView(stageButton, LinearLayout.LayoutParams(dp(100), dp(30)))
 
+        // Session status window: session identity, the big READY/STAGED/run
+        // clock, and a guidance/warning line. Visible only while armed.
+        autoPanel = panelLayout()
+        autoPanel.visibility = View.GONE
+        content.addView(autoPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        autoTitle = label("", 12, accent, true)
+        autoTimer = label("READY", 34, blue, true)
+        autoDetail = label("", 11, muted)
+        autoPanel.addView(autoTitle, rowHeight(24))
+        autoPanel.addView(autoTimer, LinearLayout.LayoutParams(-1, dp(56)))
+        autoPanel.addView(autoDetail, rowHeight(22))
+
         // One-line equipment summary; tap opens the setup page for details.
         equipStatus = label("", 11, muted)
         equipStatus.setOnClickListener { showSetup() }
-        page.addView(equipStatus, LinearLayout.LayoutParams(-1, dp(30)))
+        content.addView(equipStatus, LinearLayout.LayoutParams(-1, dp(30)))
 
+        // Direct child of the page (not the scroller) so it stays visible when
+        // gate picking collapses the scroller and the map takes over.
         mapPickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -630,7 +686,7 @@ class MainActivity : Activity() {
         val chosen = sessions.filterIndexed { i, s -> checked[i] && s.hasData }
         when {
             chosen.size == 1 -> showExportOptions(chosen[0].dir, sessions.map { it.dir })
-            chosen.size > 1 -> shareFiles(chosen.flatMap { it.shareable }, emailOnly = false)
+            chosen.size > 1 -> shareSessionsZipped(chosen)
             checked.any() -> message("Selected sessions have no .fit or .csv files yet.")
             else -> {
                 val all = sessions.filter { it.hasData }
@@ -638,9 +694,9 @@ class MainActivity : Activity() {
                     message("No completed sessions to export.")
                 } else {
                     AlertDialog.Builder(this)
-                        .setMessage("Export all ${all.size} stored sessions?")
+                        .setMessage("Export all ${all.size} stored sessions as one .zip per session?")
                         .setPositiveButton("EXPORT ALL") { _, _ ->
-                            shareFiles(all.flatMap { it.shareable }, emailOnly = false)
+                            shareSessionsZipped(all)
                         }
                         .setNegativeButton("Cancel") { _, _ -> showSessionManager(sessions, checked) }
                         .show()
@@ -697,8 +753,8 @@ class MainActivity : Activity() {
         if (info.isAutocross) {
             val runCsvs = info.shareable.filter { it.name.endsWith(".csv") }
             if (runCsvs.isNotEmpty()) {
-                actions += "Share session (${runCsvs.size} .CSV files)" to {
-                    shareFiles(runCsvs, emailOnly = false)
+                actions += "Share session CSVs (.ZIP, ${runCsvs.size} files)" to {
+                    shareSessionZip(dir, runCsvs, suffix = "csv", emailOnly = false, title = info.title)
                 }
             }
             if (info.runs != null) {
@@ -707,10 +763,8 @@ class MainActivity : Activity() {
             info.runFiles.filter { it.name.endsWith(".csv") }.forEach { runCsv ->
                 val stem = runCsv.name.removeSuffix(".csv")
                 val clock = info.clockFiles.firstOrNull { it.name == "$stem-clock.csv" }
-                val video = info.videos.firstOrNull { it.name == "$stem.mp4" }
-                actions += "Share $stem (.CSV${if (clock != null) " + clock.csv" else ""}" +
-                    "${if (video != null) " + mp4" else ""})" to {
-                    shareFiles(listOfNotNull(runCsv, clock, video), emailOnly = false)
+                actions += "Share $stem (.ZIP)" to {
+                    shareSessionZip(dir, listOfNotNull(runCsv, clock), suffix = stem, emailOnly = false, title = info.title)
                 }
             }
         }
@@ -719,24 +773,24 @@ class MainActivity : Activity() {
             // the PC overlay needs to sync video; clock.csv rides along as the
             // human-readable copy of those probe rows.
             val files = listOfNotNull(csv, File(dir, "clock.csv").takeIf { it.isFile })
-            actions += "Share session (.CSV + clock.csv)" to {
-                shareFiles(files, emailOnly = false)
+            actions += "Share session CSV + clock (.ZIP)" to {
+                shareSessionZip(dir, files, suffix = "csv", emailOnly = false, title = info.title)
             }
         }
         if (info.videos.isNotEmpty()) {
             actions += "Share phone video (${info.videos.size} .MP4)" to {
-                shareFiles(info.videos, emailOnly = false)
+                shareSessionVideos(dir, info.videos)
             }
         }
         if (info.auxFiles.isNotEmpty()) {
-            actions += "Share diagnostic logs (${info.auxFiles.size} files)" to {
-                shareFiles(info.auxFiles, emailOnly = false)
+            actions += "Share diagnostic logs (.ZIP, ${info.auxFiles.size} files)" to {
+                shareSessionZip(dir, info.auxFiles, suffix = "diagnostics", emailOnly = false, title = info.title)
             }
         }
-        val everything = info.shareable + info.auxFiles
+        val everything = sessionZipFiles(dir)
         if (everything.isNotEmpty()) {
-            actions += "Email session + debug logs (${everything.size} files)" to {
-                shareFiles(everything, emailOnly = true)
+            actions += "Email session + debug logs (.ZIP, ${everything.size} files)" to {
+                shareSessionZip(dir, everything, suffix = null, emailOnly = true, title = info.title)
             }
         }
         if (info.isAutocross || csv.isFile) {
@@ -820,35 +874,124 @@ class MainActivity : Activity() {
         show()
     }
 
-    private fun shareFiles(files: List<File>, emailOnly: Boolean) {
-        if (files.isEmpty()) return
-        val uris = ArrayList<Uri>(files.map {
-            LogFileProvider.uriForFile(this, it.parentFile!!.name, it.name)
-        })
-        val sessionNames = files.mapTo(LinkedHashSet()) { it.parentFile!!.name }
-        val subject = if (sessionNames.size == 1) "Citius telemetry log ${sessionNames.first()}"
-            else "Citius telemetry logs (${sessionNames.size} sessions)"
+    private data class ShareItem(val uri: Uri, val display: String)
+
+    private class ZipSpec(val dirName: String, val display: String, val files: List<File>)
+
+    /**
+     * A session folder's packable files: everything except videos (too large to
+     * duplicate into a staged zip) and previously staged archives.
+     */
+    private fun sessionZipFiles(dir: File): List<File> =
+        (dir.listFiles { f -> f.isFile && !SessionExport.excludedFromZip(f.name) }
+            ?: emptyArray()).sortedBy { it.name }
+
+    /** Zips [files] from session [dir] and shares the archive as `<label>[-suffix].zip`. */
+    private fun shareSessionZip(
+        dir: File,
+        files: List<File>,
+        suffix: String?,
+        emailOnly: Boolean,
+        title: String? = null
+    ) {
+        val label = SessionExport.sessionLabel(dir.name, title)
+        zipAndShare(
+            listOf(ZipSpec(dir.name, SessionExport.zipName(label, suffix), files)),
+            emailOnly
+        )
+    }
+
+    /** One `<session>.zip` per session — the only multi-session export, so shared names never collide. */
+    private fun shareSessionsZipped(sessions: List<SessionStore.Info>) {
+        zipAndShare(
+            sessions.map {
+                ZipSpec(it.dir.name,
+                    SessionExport.zipName(SessionExport.sessionLabel(it.dir.name, it.title)),
+                    sessionZipFiles(it.dir))
+            },
+            emailOnly = false
+        )
+    }
+
+    /**
+     * Phone-camera videos export directly (no zip copy) but carry the session
+     * name in their display name so `run-001.mp4` from two sessions stays distinct.
+     */
+    private fun shareSessionVideos(dir: File, videos: List<File>) {
+        sendShare(
+            videos.filter { it.isFile }.map {
+                ShareItem(
+                    LogFileProvider.uriForFile(this, dir.name, it.name, "${dir.name}-${it.name}"),
+                    "${dir.name}-${it.name}"
+                )
+            },
+            emailOnly = false
+        )
+    }
+
+    /** Builds each [ZipSpec]'s archive on a worker thread, then opens the share sheet. */
+    private fun zipAndShare(specs: List<ZipSpec>, emailOnly: Boolean) {
+        val valid = specs.map { spec ->
+            ZipSpec(spec.dirName, spec.display,
+                spec.files.filter { it.isFile && !SessionExport.excludedFromZip(it.name) })
+        }.filter { it.files.isNotEmpty() }
+        if (valid.isEmpty()) {
+            message("Nothing to export.")
+            return
+        }
+        val staging = LogFileProvider.exportStagingDir(this).apply { mkdirs() }
+        val cutoff = System.currentTimeMillis() - ZIP_STALE_MS
+        staging.listFiles { f ->
+            f.isFile && f.name.endsWith(".zip") && f.lastModified() < cutoff
+        }?.forEach { it.delete() }
+        val fileCount = valid.sumOf { it.files.size }
+        message("Packing $fileCount files into ${valid.size} .zip${if (valid.size == 1) "" else "s"}…")
+        Thread {
+            val items = try {
+                valid.map { spec ->
+                    val out = File(staging, "${System.currentTimeMillis()}-${spec.display}")
+                    SessionExport.zip(spec.dirName, spec.files, out)
+                    ShareItem(LogFileProvider.uriForZip(this, out.name, spec.display), spec.display)
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    if (!isFinishing) message("Could not build the zip: ${error.message}")
+                }
+                return@Thread
+            }
+            runOnUiThread { if (!isFinishing) sendShare(items, emailOnly) }
+        }.start()
+    }
+
+    private fun sendShare(items: List<ShareItem>, emailOnly: Boolean) {
+        if (items.isEmpty()) return
+        val uris = ArrayList(items.map { it.uri })
+        val subject = if (items.size == 1) {
+            "Citius telemetry log ${items[0].display.removeSuffix(".zip")}"
+        } else {
+            "Citius telemetry logs (${items.size} files)"
+        }
         val intent = if (uris.size == 1) {
             Intent(Intent.ACTION_SEND).apply {
-                type = if (files[0].name.endsWith(".csv")) "text/csv" else "application/octet-stream"
+                type = exportMime(items[0].display)
                 putExtra(Intent.EXTRA_STREAM, uris[0])
             }
         } else {
             Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = "*/*"
+                type = if (items.all { it.display.endsWith(".zip") }) "application/zip" else "*/*"
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             }
         }
         intent.putExtra(Intent.EXTRA_SUBJECT, subject)
         intent.putExtra(
             Intent.EXTRA_TEXT,
-            "Attached Citius telemetry files: ${files.joinToString(", ") { it.name }}."
+            "Attached Citius telemetry files: ${items.joinToString(", ") { it.display }}."
         )
         if (emailOnly) {
             intent.putExtra(Intent.EXTRA_EMAIL, emptyArray<String>())
         }
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val clip = ClipData.newRawUri(files[0].name, uris[0])
+        val clip = ClipData.newRawUri(items[0].display, uris[0])
         for (i in 1 until uris.size) clip.addItem(ClipData.Item(uris[i]))
         intent.clipData = clip
         try {
@@ -856,6 +999,13 @@ class MainActivity : Activity() {
         } catch (error: Exception) {
             message("Could not open share sheet: ${error.message}")
         }
+    }
+
+    private fun exportMime(display: String) = when {
+        display.endsWith(".zip") -> "application/zip"
+        display.endsWith(".mp4") -> "video/mp4"
+        display.endsWith(".csv") -> "text/csv"
+        else -> "application/octet-stream"
     }
 
     // GPS
@@ -1016,18 +1166,83 @@ class MainActivity : Activity() {
                     SectorAnalysis.meters(GeoPoint(it.latitude, it.longitude),
                         t.course.start.center) / 1000)
             } ?: t.name
-        }.toTypedArray() + "New track..."
+        }.toTypedArray() + "Resume session..." + "New track..."
         AlertDialog.Builder(this)
             .setTitle(if (tracks.isEmpty()) "No saved tracks — create one" else "Select track")
             .setItems(items) { _, index ->
-                if (index == tracks.size) {
-                    loadCourseDrafts()
-                    showAutoSetup()
-                } else armFromTrack(tracks[index])
+                when {
+                    index == tracks.size -> showResumePicker()
+                    index == tracks.size + 1 -> {
+                        loadCourseDrafts()
+                        showAutoSetup()
+                    }
+                    else -> armFromTrack(tracks[index])
+                }
             }
             .setNeutralButton("DELETE TRACK...") { _, _ -> showDeleteTrack(tracks) }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    /** Stored autocross sessions the driver can reopen to add more runs. */
+    private fun showResumePicker() {
+        val autos = SessionStore.list(LogFileProvider.sessionsRoot(this)).filter { it.isAutocross }
+        if (autos.isEmpty()) {
+            message("No stored autocross sessions to resume.")
+            return
+        }
+        val items = autos.map { info ->
+            val runs = runCatching { AutocrossSession.load(info.dir).runRecords().size }
+                .getOrDefault(0)
+            "${info.displayName} — $runs run${if (runs == 1) "" else "s"}"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Resume which session?")
+            .setItems(items) { _, index -> resumeAutocross(autos[index]) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Reopens a stored autocross session so its next runs land in the same
+     * folder. The course comes from the session's own course.txt — no track
+     * selection needed — and run numbering continues after the highest stem
+     * already on disk.
+     */
+    private fun resumeAutocross(info: SessionStore.Info) {
+        if (autoEngine != null || session != null || pendingRunClose != null) {
+            message("A log or autocross session is already active.")
+            return
+        }
+        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
+            message("The camera is already recording or busy; autocross cannot take control of it.")
+            return
+        }
+        val course = AutocrossSession.loadCourse(info.dir) ?: run {
+            message("${info.dir.name} has no course.txt — it cannot be resumed.")
+            return
+        }
+        val auto = AutocrossSession.load(info.dir)
+        val highest = auto.highestRunIndex()
+        autoSession = auto
+        autoSessionLabel = info.displayName
+        autoEngine = AutocrossTiming(course, initialRunIndex = highest)
+        autoRunIndex = highest
+        autoRunStem = null
+        autoRunsCommitted = auto.runRecords().size
+        autoSummaryError = false
+        autoTimingStartUtc = null
+        autoTimingStartNanos = 0L
+        autoTimingFinishUtc = null
+        lastAutoResult = null
+        pendingRunClose = null
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateMapCourse()
+        renderAuto()
+        freshFix()?.let { handleAutoGpsEvent(NmeaEvent.Fix(it)) }
+        message("Resumed ${info.displayName} — ${autoRunsCommitted} " +
+            "run${if (autoRunsCommitted == 1) "" else "s"} on file, course loaded from the " +
+            "session. Enter staging or tap STAGE NOW to start the next run.")
     }
 
     private fun showDeleteTrack(tracks: List<TrackStore.Track>) {
@@ -1316,8 +1531,10 @@ class MainActivity : Activity() {
         setupDialog?.dismiss()
         saveCourseDrafts()
         autoSession = auto
+        autoSessionLabel = auto.dir.name
         autoEngine = AutocrossTiming(course)
         autoRunIndex = 0
+        autoRunStem = null
         autoRunsCommitted = 0
         autoSummaryError = false
         autoTimingStartUtc = null
@@ -1373,6 +1590,8 @@ class MainActivity : Activity() {
         autoEngine = null
         lastSavedSession = autoSession?.dir?.name
         autoSession = null
+        autoSessionLabel = null
+        autoRunStem = null
         if (session == null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         updateMapCourse()
         renderLog()
@@ -1416,6 +1635,7 @@ class MainActivity : Activity() {
             return
         }
         autoRunIndex = event.runIndex
+        autoRunStem = stem
         autoRecordingStartNanos = event.receivedNanos
         autoTimingStartUtc = null
         autoTimingStartNanos = 0L
@@ -1481,7 +1701,9 @@ class MainActivity : Activity() {
 
     private fun commitAutoRun() {
         val auto = autoSession ?: return
-        val stem = "run-%03d".format(Locale.US, autoRunIndex)
+        // The stem allocated when the run log opened — not derived from the
+        // run index, so resumed/orphaned numbering can never mislabel a row.
+        val stem = autoRunStem ?: "run-%03d".format(Locale.US, autoRunIndex)
         val status = if (autoTimingFinishUtc != null) "completed" else "aborted"
         val ok = runCatching {
             auto.commitRun(stem, RunRecord(
@@ -1617,6 +1839,7 @@ class MainActivity : Activity() {
         val engine = autoEngine
         stageButton.visibility = if (engine != null) View.VISIBLE else View.GONE
         stageButton.isEnabled = engine?.state == AutocrossTiming.State.ARMED && pendingRunClose == null
+        autoPanel.visibility = if (engine != null) View.VISIBLE else View.GONE
         if (engine == null) {
             autocrossButton.text = "START SESSION"
             autoStatus.text = lastAutoResult ?: "Autocross: tap START SESSION to pick a track"
@@ -1624,32 +1847,55 @@ class MainActivity : Activity() {
             return
         }
         autocrossButton.text = "END SESSION"
+        autoTitle.text = "● SESSION ACTIVE — ${autoSessionLabel ?: autoSession?.dir?.name ?: ""}"
+        autoStatus.text = "${autoRunsCommitted} run${if (autoRunsCommitted == 1) "" else "s"} recorded — tap for results"
+        autoStatus.setTextColor(muted)
+        val state = engine.state
         val phase = when {
-            pendingRunClose != null -> "FINALIZING RUN $autoRunIndex"
-            else -> when (engine.state) {
-                AutocrossTiming.State.ARMED -> "WAITING FOR STAGING | $autoRunsCommitted RUN${if (autoRunsCommitted == 1) "" else "S"}"
-                AutocrossTiming.State.RECORDING_PRE_START -> "STAGED | RECORDING | TIMER WAITING"
-                AutocrossTiming.State.TIMING -> "RUN $autoRunIndex TIMING"
-                AutocrossTiming.State.RECORDING_POST_FINISH -> "RUN $autoRunIndex FINISHED"
-            }
+            pendingRunClose != null -> "Finalizing run $autoRunIndex — the next run arms when the camera settles"
+            state == AutocrossTiming.State.ARMED -> "Enter staging or tap STAGE NOW to start recording"
+            state == AutocrossTiming.State.RECORDING_PRE_START ->
+                "Recording — the timer starts when you cross START"
+            state == AutocrossTiming.State.TIMING ->
+                "Run $autoRunIndex in progress — cross FINISH to stop the clock"
+            else -> "Recording stops after the finish buffer"
         }
-        val live = if (engine.state == AutocrossTiming.State.TIMING && autoTimingStartNanos != 0L) {
-            String.format(Locale.US, " %.1f s",
-                (SystemClock.elapsedRealtimeNanos() - autoTimingStartNanos) / 1e9)
-        } else ""
         val warnings = buildList {
             if (!camera.state.connected) add("no camera")
-            if (engine.state == AutocrossTiming.State.RECORDING_PRE_START && camera.state.connected) {
+            if (state == AutocrossTiming.State.RECORDING_PRE_START && camera.state.connected) {
                 add(if (camera.state.recording) "CAMERA RECORDING" else "CAMERA STARTING")
             }
             if (cameraArbiter?.failed == true) add("CAMERA FAILED - tap camera status to retry")
             if (autoSummaryError) add("runs.csv write failed")
         }
-        autoStatus.text = "AUTOCROSS $phase$live" +
+        autoDetail.text = phase +
             (warnings.takeIf { it.isNotEmpty() }?.joinToString("") { "  |  $it" } ?: "") +
             (lastAutoResult?.let { "  |  $it" } ?: "")
-        autoStatus.setTextColor(
-            if (engine.state == AutocrossTiming.State.ARMED && pendingRunClose == null) muted else accent)
+        autoDetail.setTextColor(if (warnings.isEmpty()) muted else accent)
+        when {
+            pendingRunClose != null -> {
+                autoTimer.text = "FINALIZING…"
+                autoTimer.setTextColor(cream)
+            }
+            state == AutocrossTiming.State.ARMED -> {
+                autoTimer.text = "READY"
+                autoTimer.setTextColor(blue)
+            }
+            state == AutocrossTiming.State.RECORDING_PRE_START -> {
+                autoTimer.text = "STAGED"
+                autoTimer.setTextColor(accent)
+            }
+            state == AutocrossTiming.State.TIMING -> {
+                autoTimer.text = formatLapTime(
+                    SystemClock.elapsedRealtimeNanos() - autoTimingStartNanos)
+                autoTimer.setTextColor(cream)
+                startLapTicker()
+            }
+            else -> {
+                autoTimer.text = "RUN $autoRunIndex DONE"
+                autoTimer.setTextColor(blue)
+            }
+        }
     }
 
     // Camera
@@ -2115,5 +2361,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val PERMISSION_REQUEST = 10
+        /** Staged export zips older than this are pruned before each new export. */
+        private const val ZIP_STALE_MS = 3_600_000L
     }
 }

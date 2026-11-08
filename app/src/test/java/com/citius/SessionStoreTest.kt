@@ -84,4 +84,24 @@ class SessionStoreTest {
         assertEquals("42 KB", SessionStore.formatSize(42_400))
         assertEquals("3.5 MB", SessionStore.formatSize(3_500_000))
     }
+
+    @Test
+    fun trackKeySuppliesTitleWhenNoRenameExists() {
+        val dir = session("autox-20261108-163350", mapOf(
+            "course.txt" to "format=autocross-session\ntrack=test\n",
+            "runs.csv" to RunRecord.HEADER + "\n"
+        ))
+        val info = SessionStore.info(dir)
+        assertEquals("test", info.title)
+        assertEquals("test (autox-20261108-163350)", info.displayName)
+    }
+
+    @Test
+    fun renameStillWinsOverTrackKey() {
+        val dir = session("autox-20261108-163350", mapOf(
+            "course.txt" to "format=autocross-session\ntrack=test\nname=Morning runs\n",
+            "runs.csv" to RunRecord.HEADER + "\n"
+        ))
+        assertEquals("Morning runs", SessionStore.info(dir).title)
+    }
 }

@@ -101,6 +101,16 @@ class AutocrossTimingTest {
     }
 
     @Test
+    fun resumedEngineContinuesRunNumbering() {
+        // A session resumed with five runs on disk numbers the next run 6.
+        val engine = AutocrossTiming(course, initialRunIndex = 5)
+        val (events, _) = drive(engine, -20.0, finishX + 10.0, 43000.0)
+        assertEquals(4, events.size)
+        assertTrue(events.all { it.runIndex == 6 })
+        assertEquals(6, engine.runIndex)
+    }
+
+    @Test
     fun bufferGatesOffsetAroundTimingLines() {
         val engine = AutocrossTiming(course)
         // One coarse segment straddling the pre-start gate only.
