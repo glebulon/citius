@@ -77,3 +77,16 @@ Implementation order: artifact routing and unwanted FIT removal; explicit synchr
 - Re-record a real driving session and re-check speed-graph smoothness + fix cadence in the exported CSV.
 - Remove or build-gate the `CitiusGps` raw/nmea logcat mirroring before release (high volume).
 - If corrupted sentences ever reappear with keep-alive active, capture pre-framing bytes again (the `gpsBytes` session-table hook is still in place).
+
+## Fix 2 — camera clock feed: start preview on late recording detection (verified)
+
+**Problem:** `startRecording` read `isWorking()` once at 750 ms; over WiFi the Ace Pro's start ack lands ~2 s late, so `startPreviewForSync` never ran — the WiFi clock channel produced zero rows in every real session, and sync fell back to the ~1 s-granularity start-event estimate.
+
+**Fix:** `startPreviewForSync(device)` now also fires from the periodic poller's idle→recording transition — the one reliable detection point regardless of ack latency or who initiated the recording (manual, autocross, camera button).
+
+**Verified:** session 20261107-205532 — 1755 preview_stream probes, trailer firstFrameUs same domain (ms×1000), `computeVideoSync` → camera-clock method, offset 2.0146 s, zero warnings. See investigation doc.
+
+**Follow-ups:**
+- Visible-event check in citius-align (one turn) to confirm residual WiFi-latency bias is small.
+- SDK can inject phone GPS into the MP4 (`startCapture(gpsInfo)`/`setGpsInfo`) — path to embedded telemetry/acceleration for Virb Edit & Insta360 Studio.
+- CitiusCam logcat mirroring is debug-useful and bounded (first 20 frames + every 300th); review before release.

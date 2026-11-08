@@ -62,7 +62,10 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     var events: ((String) -> Unit)? = null
     private var lastEventSignature: String? = null
 
-    private fun event(line: String) = events?.invoke(line)
+    private fun event(line: String) {
+        android.util.Log.d("CitiusCam", line)
+        events?.invoke(line)
+    }
     var diagnostic: CameraClockDiagnostic? = null
         private set
     /** Recent clock checks, oldest first, for the diagnostics dialog. */
@@ -120,6 +123,11 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                     }
                 } else if (working != state.recording) {
                     update { copy(recording = working, status = if (working) "Recording" else "Idle") }
+                    // Over WiFi the camera's start acknowledgement lands after
+                    // the 750 ms read-back in startRecording, so recording is
+                    // detected here instead; the preview clock feed must start
+                    // on this late transition too.
+                    if (working == true) startPreviewForSync(device)
                 }
                 // While recording, probe the camera media clock every ~10 s so
                 // the overlay can map video frames onto the phone clock.
@@ -156,6 +164,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 }
                 return
             }
+            android.util.Log.d("CitiusCam",
+                "probe phase=$phase mediaTime=$mediaTime rttMs=${(after.elapsedNs - before.elapsedNs) / 1e6}")
             clock?.invoke(before, after, mediaTime, phase)
             val measured = CameraClockDiagnostic.measure(before, after, mediaTime, diagnosticAnchor)
             diagnostic = measured
@@ -396,15 +406,26 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      * reference row (phone stamp at arrival, no round trip).
      */
     private fun startPreviewForSync(device: CameraDevice) {
+        android.util.Log.d("CitiusCam",
+            "startPreviewForSync called: wifi=${state.wifi} listener=${streamListener != null}")
         if (streamListener != null || !state.wifi) return
+        android.util.Log.d("CitiusCam", "startPreviewForSync: init")
         runCatching {
             device.preview.init(app)
             val listener = object : CameraStreamListener {
-                override fun onOpening() = Unit
-                override fun onOpened() = Unit
-                override fun onIdle() = Unit
-                override fun onParamsChanged(paramsUpdate: PreviewStreamParamsUpdate) = Unit
+                override fun onOpening() { android.util.Log.d("CitiusCam", "preview opening") }
+                override fun onOpened() { android.util.Log.d("CitiusCam", "preview opened") }
+                override fun onIdle() { android.util.Log.d("CitiusCam", "preview idle") }
+                override fun onParamsChanged(paramsUpdate: PreviewStreamParamsUpdate) {
+                    android.util.Log.d("CitiusCam", "preview params $paramsUpdate")
+                }
+                private var logged = 0
                 override fun onStreamDataNotify(streamData: PreviewStreamFrame) {
+                    if (logged < 20 || streamFramesSeen % 300 == 0) {
+                        logged++
+                        android.util.Log.d("CitiusCam", "frame ts=${streamData.timestamp} " +
+                            "type=${streamData.type} bytes=${streamData.data.size}")
+                    }
                     if (streamData.timestamp <= 0) return
                     streamFramesSeen++
                     val stamp = PhoneStamp.now()
@@ -416,9 +437,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             }
             device.preview.registerCameraStreamListener(listener)
             streamListener = listener
+            android.util.Log.d("CitiusCam", "startPreviewForSync: listener registered, startStream")
             device.preview.startStream()
+            android.util.Log.d("CitiusCam", "startPreviewForSync: startStream returned")
         }.onFailure {
             streamListener = null
+            android.util.Log.e("CitiusCam", "startPreviewForSync FAILED: ${it.message}", it)
             val stamp = PhoneStamp.now()
             timing?.record("preview_stream", stamp, stamp, it, "phase=start")
         }

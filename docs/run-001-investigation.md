@@ -151,3 +151,26 @@ Conducted November 7, 2026, approximately 19:40–19:43 America/New_York. Used t
 - Caveat: debug `CitiusGps` logcat mirroring is still enabled and emits ~30 lines/s; remove or gate before release.
 - Earlier corrupted-sentence captures (13 checksum failures, session 20261107-195906) were likely the same throttle-overflow mechanism under worse RF conditions; revisit if they recur with keep-alive active.
 - Implication for the five export issues: speed-graph dropouts and uneven CSV cadence were caused by real upstream sample loss, not export formatting. Fixes downstream (smoothing, CSV, video sync) can now assume genuine 10 Hz input.
+
+## Camera↔phone clock: the real sync failure (Nov 7, ~20:40–21:00)
+
+### Root cause found
+
+`startRecording` reads back `isWorking()` once at 750 ms. Over WiFi the Ace Pro's start acknowledgement consistently lands ~2 s late, so `working` was false, the `if (working)` block was skipped, and `startPreviewForSync` **never ran in any real session**. The periodic poller later flipped state to Recording but never started the preview feed. Verified live: logcat showed "Start sent; camera not reporting recording yet" at +2.1 s, poller-detected Recording at +4 s, zero preview callbacks in every run. This is why "switching to WiFi did nothing" — the WiFi clock channel was built but never activated.
+
+### What the camera actually offers (fw v1.1.0_build1)
+
+- `fetchMediaTime` returns **0 over BLE *and* WiFi** — dead end on this firmware.
+- `mediaOffset/V2/V3` return **calibration blobs** (IMU/lens parameters), not a media↔RTC clock map; V6 empty. `activateTime` = 2024-03 first-boot timestamp.
+- Preview-stream `PreviewStreamFrame.timestamp` is the working channel: **millisecond units, boot-relative, same domain as MP4 trailer field 24 `firstFrameUs`** (×1000).
+- `setLocalTime` remains whole-second only (measured truncation ~69 ms in the Nov-6 run; up to ~1 s + RTT worst case).
+
+### Verified end-to-end (session 20261107-205532, VID_20261107_205534_001.mp4)
+
+- Fix: `startPreviewForSync(device)` now also fires from the poller's idle→recording transition.
+- 1,755 `preview_stream` clock rows captured; camera clock runs +865 ppm fast (~52 ms/min — inside drift-fit range).
+- Trailer: `firstFrameUs = 1010066443` (1010.066 s uptime) vs first probe 1011190 ms — domains match.
+- `computeVideoSync` on real data: **method=camera-clock, offset=2.0146 s, unit=ms, 1755 probes, zero warnings** — replaces the prior start-event estimate (the ~337 ms error band).
+- Unified CSV carries all 1756 `camera_clock` rows; web parser path (`source=camera_clock`) confirmed.
+- Residual bias: WiFi one-way latency (p50 ≈14 ms, p95 ≈64 ms) folds into the mapped offset as a roughly constant shift; acceptable for autocross, worth a visible-event sanity check once.
+- Note: `firstGpsUtcMs` (trailer field 36) = phone-fed GPS embed timestamp, not a frame anchor — camera has no GPS; SDK `startCapture(gpsInfo)`/`setGpsInfo` can inject ours (relevant for Virb/Studio telemetry).
