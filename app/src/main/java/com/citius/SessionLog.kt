@@ -180,6 +180,7 @@ class SessionLog private constructor(
                 )
             )
             fitWriter?.writeGps(fix, utc, alt)
+            fitWriter?.writeAccel(accel, utc)
         }
     }
 

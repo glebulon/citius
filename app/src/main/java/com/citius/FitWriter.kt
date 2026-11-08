@@ -162,6 +162,40 @@ class FitWriter(file: File, private val startUtcMs: Long) : Closeable {
         }
     }
 
+    /**
+     * GPS-derived accelerometer_data (mesg 165): the calibrated fields Virb
+     * Edit reads for its G-Metrix gauges. X = longitudinal g, Y = lateral g;
+     * Z stays absent because GPS cannot measure it.
+     */
+    fun writeAccel(accel: GpsAccel, utcMs: Long) {
+        if (closed || (accel.lateralMps2 == null && accel.longitudinalMps2 == null)) return
+        if (utcMs > lastUtcMs) lastUtcMs = utcMs
+        val (fitSec, fitMs) = toFitTime(utcMs)
+        if (!defined[LOCAL_ACCELEROMETER]) {
+            writeDefinition(
+                LOCAL_ACCELEROMETER,
+                MESG_ACCELEROMETER_DATA,
+                listOf(
+                    FieldDef(253, 4, UINT32),  // timestamp (s)
+                    FieldDef(0, 2, UINT16),    // timestamp_ms (ms)
+                    FieldDef(1, 2, UINT16),    // sample_time_offset (ms)
+                    FieldDef(5, 4, FLOAT32),   // calibrated_accel_x (g)
+                    FieldDef(6, 4, FLOAT32)    // calibrated_accel_y (g)
+                )
+            )
+            defined[LOCAL_ACCELEROMETER] = true
+        }
+        val x = accel.longitudinalMps2?.div(GpsAccelTracker.G_MPS2)?.toFloat() ?: Float.NaN
+        val y = accel.lateralMps2?.div(GpsAccelTracker.G_MPS2)?.toFloat() ?: Float.NaN
+        writeData(LOCAL_ACCELEROMETER) {
+            putUInt32(fitSec)
+            putUInt16(fitMs)
+            putUInt16(0)
+            putFloat32(x)
+            putFloat32(y)
+        }
+    }
+
     fun writeObd(sample: ObdSample, utcMs: Long) {
         if (closed || sample.values.isEmpty()) return
         if (utcMs > lastUtcMs) lastUtcMs = utcMs
@@ -519,6 +553,7 @@ class FitWriter(file: File, private val startUtcMs: Long) : Closeable {
             write((v ushr 24) and 0xFF)
         }
         fun putUInt32(v: Long) = putSInt32(v.toInt())
+        fun putFloat32(v: Float) = putSInt32(v.toRawBits())
     }
 
     companion object {
@@ -542,6 +577,7 @@ class FitWriter(file: File, private val startUtcMs: Long) : Closeable {
         const val MESG_CAMERA_EVENT = 161
         const val MESG_TIMESTAMP_CORRELATION = 162
         const val MESG_OBDII_DATA = 174
+        const val MESG_ACCELEROMETER_DATA = 165
 
         const val CAMERA_EVENT_VIDEO_START = 0
         const val CAMERA_EVENT_VIDEO_END = 2
@@ -555,6 +591,7 @@ class FitWriter(file: File, private val startUtcMs: Long) : Closeable {
         private const val LOCAL_RECORD = 6
         private const val LOCAL_OBDII_DATA = 7
         private const val LOCAL_LAP = 8
+        private const val LOCAL_ACCELEROMETER = 11
         private const val LOCAL_SESSION = 9
         private const val LOCAL_ACTIVITY = 10
 
@@ -565,6 +602,7 @@ class FitWriter(file: File, private val startUtcMs: Long) : Closeable {
         const val UINT16 = 0x84
         const val SINT32 = 0x85
         const val UINT32 = 0x86
+        const val FLOAT32 = 0x88
         const val UINT32Z = 0x8C
         const val BYTE = 0x0D
 
