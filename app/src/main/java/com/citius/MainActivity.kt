@@ -1660,6 +1660,7 @@ class MainActivity : Activity() {
     private var diagnosticSetButton: Button? = null
     private var diagnosticWifiButton: Button? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiAutoRequested = false
 
     private fun showCameraDiagnostics() {
         cameraDiagnosticsDialog?.dismiss()
@@ -1820,6 +1821,15 @@ class MainActivity : Activity() {
         session?.event("camera", cameraStatus.text.toString())
         updateCameraDiagnostics()
         cameraArbiter?.onCameraState(state.busy, state.recording)
+        // Auto-upgrade BLE to WiFi: the preview-stream clock feed and fast
+        // commands both need WiFi, and the manual transport button only did
+        // this step anyway.
+        if (!state.connected) wifiAutoRequested = false
+        else if (!state.wifi && !state.busy && !wifiAutoRequested &&
+            Build.VERSION.SDK_INT >= 29) {
+            wifiAutoRequested = true
+            switchCameraToWifi()
+        }
         renderEquipment()
         maybeFinalizeRunLog()
     }
