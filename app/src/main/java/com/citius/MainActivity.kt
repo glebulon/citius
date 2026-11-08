@@ -149,6 +149,14 @@ class MainActivity : Activity() {
             (session ?: pendingRunClose)?.cameraDiagnostic(value, phase)
         }
         camera.events = { line -> (session ?: pendingRunClose)?.event("camera", line) }
+        camera.gpsProvider = {
+            lastFix?.let { fix ->
+                com.arashivision.sdk.camera.api.param.gps.GpsInfo(
+                    fix.latitude, fix.longitude, fix.altitudeMeters ?: 0.0,
+                    System.currentTimeMillis()
+                )
+            }
+        }
         val phoneCam = PhoneCamera(application, ::renderPhoneCamera)
         phoneCam.timing = InstaCamera.TimingSink { action, before, after, failure, detail ->
             (session ?: pendingRunClose)?.camera(action, before, after, failure, detail)

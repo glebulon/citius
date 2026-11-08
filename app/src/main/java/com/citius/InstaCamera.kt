@@ -13,6 +13,7 @@ import com.arashivision.sdk.camera.api.preview.CameraStreamListener
 import com.arashivision.sdk.camera.api.preview.PreviewStreamFrame
 import com.arashivision.sdk.camera.api.preview.PreviewStreamParamsUpdate
 import com.arashivision.sdk.camera.core.model.option.LocalTime
+import com.arashivision.sdk.camera.api.param.gps.GpsInfo
 import java.util.TimeZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +61,13 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      * status/diagnostics UI shows, persisted so it can be exported.
      */
     var events: ((String) -> Unit)? = null
+    /**
+     * Supplies the freshest GPS fix for embedding into the MP4's GPS track
+     * record (camera aligns the track to frames by `timestampMs`). Called on
+     * start/stop capture and ~1.5 s while recording, mirroring the SDK demo.
+     */
+    var gpsProvider: (() -> GpsInfo?)? = null
+    private var lastGpsPushMs = 0L
     private var lastEventSignature: String? = null
 
     private fun event(line: String) {
@@ -128,6 +136,14 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                     // detected here instead; the preview clock feed must start
                     // on this late transition too.
                     if (working == true) startPreviewForSync(device)
+                }
+                // Feed the GPS track channel while recording (~1.5 s cadence).
+                if (working == true && gpsProvider != null &&
+                    System.currentTimeMillis() - lastGpsPushMs >= 1400) {
+                    lastGpsPushMs = System.currentTimeMillis()
+                    gpsProvider?.invoke()?.let { info ->
+                        runCatching { device.capture.setGpsInfo(info) }
+                    }
                 }
                 // While recording, probe the camera media clock every ~10 s so
                 // the overlay can map video frames onto the phone clock.
@@ -367,7 +383,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 capture.syncAllParams()
             }
             try {
-                timed("startCapture") { capture.startCapture() }
+                val gps = gpsProvider?.invoke()
+                timed("startCapture") { capture.startCapture(gps) }
             } finally {
                 main.post(onStarted)
             }
@@ -392,7 +409,8 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         val device = connectedCamera()
         task("Stopping video recording", after) {
             stopPreviewForSync()
-            timed("stopCapture") { device.capture.stopCapture() }
+            val gps = gpsProvider?.invoke()
+            timed("stopCapture") { device.capture.stopCapture(gps) }
             val working = timed("stop_isWorking") { device.capture.isWorking() }
             update {
                 copy(recording = working, status = if (working) "Stop sent; camera still recording" else "Idle")
