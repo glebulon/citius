@@ -90,6 +90,8 @@ class MainActivity : Activity() {
     private var lastAutoResult: String? = null
     private var autoRunsCommitted = 0
     private var autoSummaryError = false
+    /** Fastest completed lap/run in the active session; drives the live delta. */
+    private var bestLapSeconds: Double? = null
     private var pendingRunClose: SessionLog? = null
     private var runTimingSink: InstaCamera.TimingSink? = null
     private var cameraArbiter: CameraReconciler? = null
@@ -99,6 +101,8 @@ class MainActivity : Activity() {
     private var finishDraft = GateDraft()
     private var stagingDraft = GateDraft(width = "10")
     private var bufferDraft = "3.048"
+    /** Track-day (true) vs autocross (false) for the open setup dialog. */
+    private var setupLapping = false
 
     private class GateDraft(var point: GeoPoint? = null, var heading: String = "", var width: String = "10")
 
@@ -116,6 +120,7 @@ class MainActivity : Activity() {
     private lateinit var autoPanel: LinearLayout
     private lateinit var autoTitle: TextView
     private lateinit var autoTimer: TextView
+    private lateinit var autoDelta: TextView
     private lateinit var autoDetail: TextView
     private lateinit var logStatus: TextView
     private lateinit var equipStatus: TextView
@@ -143,8 +148,16 @@ class MainActivity : Activity() {
                 lapTickActive = false
                 return
             }
-            autoTimer.text = formatLapTime(
-                SystemClock.elapsedRealtimeNanos() - autoTimingStartNanos)
+            val elapsedNs = SystemClock.elapsedRealtimeNanos() - autoTimingStartNanos
+            autoTimer.text = formatLapTime(elapsedNs)
+            val best = bestLapSeconds
+            if (best == null) {
+                autoDelta.text = ""
+            } else {
+                val delta = elapsedNs / 1e9 - best
+                autoDelta.text = String.format(Locale.US, "%+.2f", delta)
+                autoDelta.setTextColor(if (delta < 0.0) blue else accent)
+            }
             handler.postDelayed(this, 50)
         }
     }
@@ -295,7 +308,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         content.addView(autoRow, rowHeight(36))
-        autoStatus = label("Autocross: tap AUTOCROSS to arm a session", 11, muted)
+        autoStatus = label("No session — tap START SESSION to pick a track", 11, muted)
         autoStatus.setOnClickListener {
             autoSession?.let { showRunResults(it.dir) }
         }
@@ -318,9 +331,15 @@ class MainActivity : Activity() {
         content.addView(autoPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         autoTitle = label("", 12, accent, true)
         autoTimer = label("READY", 34, blue, true)
+        autoDelta = label("", 20, muted, true)
         autoDetail = label("", 11, muted)
         autoPanel.addView(autoTitle, rowHeight(24))
-        autoPanel.addView(autoTimer, LinearLayout.LayoutParams(-1, dp(56)))
+        autoPanel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            addView(autoTimer, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(autoDelta, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(4) })
+        }, LinearLayout.LayoutParams(-1, dp(56)))
         autoPanel.addView(autoDetail, rowHeight(22))
 
         // One-line equipment summary; tap opens the setup page for details.
@@ -541,7 +560,7 @@ class MainActivity : Activity() {
 
     private fun startLog() {
         if (autoEngine != null) {
-            message("An autocross session is armed. End it before starting a manual log.")
+            message("A session is armed. End it before starting a manual log.")
             return
         }
         if (pendingRunClose != null) {
@@ -628,7 +647,7 @@ class MainActivity : Activity() {
 
     private fun exportClicked() {
         if (autoEngine != null) {
-            message("End the autocross session before exporting it.")
+            message("End the session before exporting it.")
             return
         }
         if (pendingRunClose != null) {
@@ -842,9 +861,11 @@ class MainActivity : Activity() {
 
     private fun showRunResults(dir: File) {
         val records = AutocrossSession.load(dir).runRecords()
+        val lapping = AutocrossSession.loadCourse(dir)?.lapping == true
+        val noun = if (lapping) "Lap" else "Run"
         if (records.isEmpty()) {
-            AlertDialog.Builder(this).setTitle("Runs in ${dir.name}")
-                .setMessage("No runs recorded.").setPositiveButton("OK", null).show()
+            AlertDialog.Builder(this).setTitle("${noun}s in ${dir.name}")
+                .setMessage("No ${noun.lowercase()}s recorded.").setPositiveButton("OK", null).show()
             return
         }
         fun invalidSet() = File(dir, "invalid.txt").takeIf { it.isFile }
@@ -853,15 +874,16 @@ class MainActivity : Activity() {
         fun show() {
             val invalid = invalidSet()
             AlertDialog.Builder(this)
-                .setTitle("Runs in ${dir.name} — tap to mark invalid/valid")
+                .setTitle("${noun}s in ${dir.name} — tap to mark invalid/valid")
                 .setItems(records.map { r ->
-                    "Run ${r.index}: " +
+                    "$noun ${r.index}: " +
                         (r.durationSeconds?.let { String.format(Locale.US, "%.3f s", it) } ?: "--") +
-                        "  ${r.status}" + (if (r.stem in invalid) "  (invalid)" else "")
+                        "  ${r.status}" + (if ((if (lapping) r.index.toString() else r.stem) in invalid)
+                            "  (invalid)" else "")
                 }.toTypedArray()) { _, i ->
                     val set = invalidSet()
-                    val stem = records[i].stem
-                    if (!set.remove(stem)) set += stem
+                    val key = if (lapping) records[i].index.toString() else records[i].stem
+                    if (!set.remove(key)) set += key
                     File(dir, "invalid.txt").writeText(set.sorted().joinToString("\n") + "\n")
                     show()
                 }
@@ -1144,7 +1166,7 @@ class MainActivity : Activity() {
             return
         }
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            message("The camera is already recording or busy; autocross cannot take control of it.")
+            message("The camera is already recording or busy; a session cannot take control of it.")
             return
         }
         showTrackPicker()
@@ -1166,15 +1188,15 @@ class MainActivity : Activity() {
                     SectorAnalysis.meters(GeoPoint(it.latitude, it.longitude),
                         t.course.start.center) / 1000)
             } ?: t.name
-        }.toTypedArray() + "Resume session..." + "New track..."
+        }.toTypedArray() + "Resume session..." + "New track day..." + "New autocross course..."
         AlertDialog.Builder(this)
             .setTitle(if (tracks.isEmpty()) "No saved tracks — create one" else "Select track")
             .setItems(items) { _, index ->
                 when {
                     index == tracks.size -> showResumePicker()
-                    index == tracks.size + 1 -> {
+                    index == tracks.size + 1 || index == tracks.size + 2 -> {
                         loadCourseDrafts()
-                        showAutoSetup()
+                        showAutoSetup(lapping = index == tracks.size + 1)
                     }
                     else -> armFromTrack(tracks[index])
                 }
@@ -1188,7 +1210,7 @@ class MainActivity : Activity() {
     private fun showResumePicker() {
         val autos = SessionStore.list(LogFileProvider.sessionsRoot(this)).filter { it.isAutocross }
         if (autos.isEmpty()) {
-            message("No stored autocross sessions to resume.")
+            message("No stored sessions to resume.")
             return
         }
         val items = autos.map { info ->
@@ -1211,11 +1233,11 @@ class MainActivity : Activity() {
      */
     private fun resumeAutocross(info: SessionStore.Info) {
         if (autoEngine != null || session != null || pendingRunClose != null) {
-            message("A log or autocross session is already active.")
+            message("A log or session is already active.")
             return
         }
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            message("The camera is already recording or busy; autocross cannot take control of it.")
+            message("The camera is already recording or busy; the session cannot take control of it.")
             return
         }
         val course = AutocrossSession.loadCourse(info.dir) ?: run {
@@ -1230,6 +1252,7 @@ class MainActivity : Activity() {
         autoRunIndex = highest
         autoRunStem = null
         autoRunsCommitted = auto.runRecords().size
+        bestLapSeconds = auto.runRecords().mapNotNull { it.durationSeconds }.minOrNull()
         autoSummaryError = false
         autoTimingStartUtc = null
         autoTimingStartNanos = 0L
@@ -1241,8 +1264,10 @@ class MainActivity : Activity() {
         renderAuto()
         freshFix()?.let { handleAutoGpsEvent(NmeaEvent.Fix(it)) }
         message("Resumed ${info.displayName} — ${autoRunsCommitted} " +
-            "run${if (autoRunsCommitted == 1) "" else "s"} on file, course loaded from the " +
-            "session. Enter staging or tap STAGE NOW to start the next run.")
+            "${if (course.lapping) "lap" else "run"}${if (autoRunsCommitted == 1) "" else "s"} on " +
+            "file, course loaded from the session. " +
+            if (course.lapping) "Cross Start/Finish to continue lapping, or tap START STINT to " +
+                "open a new stint." else "Enter staging or tap STAGE NOW to start the next run.")
     }
 
     private fun showDeleteTrack(tracks: List<TrackStore.Track>) {
@@ -1262,7 +1287,28 @@ class MainActivity : Activity() {
     }
 
     private fun armFromTrack(track: TrackStore.Track) {
-        if (!beginAutoSession(track.course, "track '${track.name}'", track.name)) return
+        // A lapping course has only the Start/Finish gate, so the staged
+        // autocross flow cannot work on it — only real start+finish tracks get
+        // the session-type choice.
+        if (track.course.lapping) {
+            armTrack(track, track.course)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("'${track.name}' — session type")
+            .setItems(arrayOf(
+                "Track day — hot laps at Start/Finish",
+                "Autocross — staging, start and finish gates")) { _, which ->
+                armTrack(track, track.course.copy(
+                    lapping = which == 0,
+                    staging = if (which == 0) null else track.course.staging))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun armTrack(track: TrackStore.Track, course: Course) {
+        if (!beginAutoSession(course, "track '${track.name}'", track.name)) return
         lastFix?.let { fix ->
             val d = SectorAnalysis.meters(
                 GeoPoint(fix.latitude, fix.longitude), track.course.start.center)
@@ -1334,7 +1380,7 @@ class MainActivity : Activity() {
             else {
                 draft.point = GeoPoint(fix.latitude, fix.longitude)
                 captureDraftsFrom()
-                showAutoSetup()
+                showAutoSetup(setupLapping)
             }
         }
         val useMap = actionButton("SET ON MAP").apply { background = rounded(panel) }
@@ -1379,7 +1425,8 @@ class MainActivity : Activity() {
         bufferEdit?.text?.toString()?.trim()?.let { bufferDraft = it }
     }
 
-    private fun showAutoSetup() {
+    private fun showAutoSetup(lapping: Boolean = false) {
+        setupLapping = lapping
         setupDialog?.dismiss()
         setupEdits.clear()
         val content = LinearLayout(this).apply {
@@ -1387,27 +1434,35 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         content.addView(label(
-            "Set each gate on the map. Rotate the map so you drive toward the arrow, then " +
-                "adjust the line width. Entering staging starts telemetry and camera recording; " +
-                "only crossing START begins the timer. Recording stops after the finish buffer.",
+            if (lapping)
+                "Set the Start/Finish gate on the map. Rotate the map so you drive toward the " +
+                    "arrow, then adjust the line width. Each crossing ends the current lap and " +
+                    "starts the next; recording runs until END SESSION."
+            else
+                "Set each gate on the map. Rotate the map so you drive toward the arrow, then " +
+                    "adjust the line width. Entering staging starts telemetry and camera recording; " +
+                    "only crossing START begins the timer. Recording stops after the finish buffer.",
             11, muted), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        content.addView(gateEditor("START GATE", startDraft, 1),
+        content.addView(gateEditor(if (lapping) "START/FINISH GATE" else "START GATE",
+            startDraft, 1),
             LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        content.addView(gateEditor("FINISH GATE", finishDraft, 2),
-            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        val bufferRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        if (!lapping) {
+            content.addView(gateEditor("FINISH GATE", finishDraft, 2),
+                LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            val bufferRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            content.addView(bufferRow, rowHeight(40))
+            bufferRow.addView(label("After finish (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
+            bufferEdit = EditText(this).apply {
+                setText(bufferDraft)
+                setTextColor(cream); textSize = 12f
+            }
+            bufferRow.addView(bufferEdit, LinearLayout.LayoutParams(0, -1, 1f))
         }
-        content.addView(bufferRow, rowHeight(40))
-        bufferRow.addView(label("After finish (m)", 11, muted), LinearLayout.LayoutParams(0, -1, 1.4f))
-        bufferEdit = EditText(this).apply {
-            setText(bufferDraft)
-            setTextColor(cream); textSize = 12f
-        }
-        bufferRow.addView(bufferEdit, LinearLayout.LayoutParams(0, -1, 1f))
         setupDialog = AlertDialog.Builder(this)
-            .setTitle("New track")
+            .setTitle(if (lapping) "New track day course" else "New autocross course")
             .setView(ScrollView(this).apply { addView(content) })
             .setPositiveButton("START SESSION", null)
             .setNeutralButton("SAVE TRACK", null)
@@ -1427,6 +1482,9 @@ class MainActivity : Activity() {
         return try {
             val start = TimingLine(startDraft.point ?: return null, heading(startDraft.heading) ?: return null,
                 startDraft.width.toDoubleOrNull() ?: return null)
+            if (setupLapping) {
+                return Course(start, start, 3.048, lapping = true)
+            }
             val finish = TimingLine(finishDraft.point ?: return null, heading(finishDraft.heading) ?: return null,
                 finishDraft.width.toDoubleOrNull() ?: return null)
             Course(start, finish, bufferDraft.toDoubleOrNull() ?: return null,
@@ -1453,22 +1511,37 @@ class MainActivity : Activity() {
         val finishWidth = finish.width.toDoubleOrNull()
         val buffer = bufferDraft.toDoubleOrNull()
         when {
-            start.point == null || finish.point == null -> {
+            start.point == null -> {
+                message(if (setupLapping) "Set the Start/Finish gate position first."
+                    else "Set both the start and finish gate positions first.")
+                return null
+            }
+            !setupLapping && finish.point == null -> {
                 message("Set both the start and finish gate positions first.")
                 return null
             }
-            startHeading == null || finishHeading == null -> {
-                message("Set the travel direction for both gates on the map.")
+            startHeading == null || (!setupLapping && finishHeading == null) -> {
+                message(if (setupLapping) "Set the Start/Finish travel direction on the map."
+                    else "Set the travel direction for both gates on the map.")
                 return null
             }
             startWidth == null || startWidth !in 0.1..1000.0 ||
-                finishWidth == null || finishWidth !in 0.1..1000.0 -> {
+                (!setupLapping && (finishWidth == null || finishWidth !in 0.1..1000.0)) -> {
                 message("Gate width must be between 0.1 and 1000 meters.")
                 return null
             }
-            buffer == null || buffer <= 0.0 || buffer > 100.0 -> {
+            !setupLapping && (buffer == null || buffer <= 0.0 || buffer > 100.0) -> {
                 message("Record buffer must be between 0 and 100 meters (10 ft = 3.048).")
                 return null
+            }
+        }
+        if (setupLapping) {
+            val line = TimingLine(start.point!!, startHeading!!, startWidth!!)
+            return try {
+                Course(line, line, 3.048, lapping = true)
+            } catch (error: IllegalArgumentException) {
+                message(error.message ?: "Invalid course")
+                null
             }
         }
         val stagingRadius = stagingDraft.width.toDoubleOrNull()?.takeIf { it in 1.0..100.0 } ?: 10.0
@@ -1498,12 +1571,12 @@ class MainActivity : Activity() {
     private fun armFromDrafts() {
         // Re-check exclusivity: state may have changed while the dialog was open.
         if (autoEngine != null || session != null || pendingRunClose != null) {
-            message("A log or autocross session is already active.")
+            message("A log or session is already active.")
             setupDialog?.dismiss()
             return
         }
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            message("The camera is already recording or busy; autocross cannot take control of it.")
+            message("The camera is already recording or busy; a session cannot take control of it.")
             return
         }
         val course = courseFromDrafts() ?: return
@@ -1525,7 +1598,7 @@ class MainActivity : Activity() {
         val auto = try {
             AutocrossSession.create(root, metadata, course)
         } catch (error: Exception) {
-            message("Cannot create the autocross session: ${error.message}")
+            message("Cannot create the session: ${error.message}")
             return false
         }
         setupDialog?.dismiss()
@@ -1536,6 +1609,7 @@ class MainActivity : Activity() {
         autoRunIndex = 0
         autoRunStem = null
         autoRunsCommitted = 0
+        bestLapSeconds = null
         autoSummaryError = false
         autoTimingStartUtc = null
         autoTimingFinishUtc = null
@@ -1545,12 +1619,19 @@ class MainActivity : Activity() {
         updateMapCourse()
         renderAuto()
         freshFix()?.let { handleAutoGpsEvent(NmeaEvent.Fix(it)) }
-        message("Autocross armed in ${auto.dir.name} with $description. Enter staging or tap " +
-            "STAGE NOW to start recording before your run. The timer starts only at START; the " +
-            "session stays armed until END SESSION. Times are GPS-derived estimates, not " +
-            "official timing." +
-            if (trackName == null)
-                " Staging was auto-placed before the start line." else "")
+        message(
+            if (course.lapping)
+                "Session armed in ${auto.dir.name} with $description. Recording opens at the " +
+                    "first Start/Finish crossing (or tap START STINT to start in the pits); each " +
+                    "crossing ends a lap and starts the next. Recording runs until END SESSION. " +
+                    "Times are GPS-derived estimates, not official timing."
+            else
+                "Autocross armed in ${auto.dir.name} with $description. Enter staging or tap " +
+                    "STAGE NOW to start recording before your run. The timer starts only at START; the " +
+                    "session stays armed until END SESSION. Times are GPS-derived estimates, not " +
+                    "official timing." +
+                    if (trackName == null)
+                        " Staging was auto-placed before the start line." else "")
         return true
     }
 
@@ -1576,8 +1657,8 @@ class MainActivity : Activity() {
 
     private fun confirmEndAutocross() {
         AlertDialog.Builder(this)
-            .setTitle("End autocross session?")
-            .setMessage("The current run (if any) is saved with its data so far and the session stops arming.")
+            .setTitle("End session?")
+            .setMessage("The current run or lap (if any) is saved with its data so far and the session stops arming.")
             .setPositiveButton("END SESSION") { _, _ -> endAutocross() }
             .setNegativeButton("Cancel", null)
             .show()
@@ -1592,6 +1673,7 @@ class MainActivity : Activity() {
         autoSession = null
         autoSessionLabel = null
         autoRunStem = null
+        bestLapSeconds = null
         if (session == null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         updateMapCourse()
         renderLog()
@@ -1626,9 +1708,11 @@ class MainActivity : Activity() {
     private fun openAutoRun(event: AutoEvent.RecordingStarted) {
         val auto = autoSession ?: return
         val stem = auto.nextRunStem()
+        val lapping = autoEngine?.course?.lapping == true
         val log = try {
             SessionLog.startRun(auto.dir, stem,
-                sessionMetadata() + mapOf("run" to stem, "mode" to "autocross"))
+                sessionMetadata() + mapOf("run" to stem,
+                    "mode" to if (lapping) "race" else "autocross"))
         } catch (error: Exception) {
             message("Cannot open run log: ${error.message}")
             endAutocross()
@@ -1641,9 +1725,12 @@ class MainActivity : Activity() {
         autoTimingStartNanos = 0L
         autoTimingFinishUtc = null
         session = log
+        log.lapIndex = event.runIndex
         camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
-        log.event("autocross", "$stem recording started before timed run", event.receivedNanos)
+        log.event("autocross",
+            if (lapping) "$stem recording started — lap ${event.runIndex} begins at Start/Finish"
+            else "$stem recording started before timed run", event.receivedNanos)
         startPhoneCapture(log)
         if (!camera.state.connected) {
             log.event("camera", "No camera connected; run logged without video")
@@ -1680,15 +1767,30 @@ class MainActivity : Activity() {
             is AutoEvent.TimingStarted -> {
                 autoTimingStartUtc = event.utcSeconds
                 autoTimingStartNanos = event.receivedNanos
-                session?.event("autocross", "timing start (GPS)", event.receivedNanos)
+                autoTimingFinishUtc = null // new lap/run clears the previous finish
+                autoRunIndex = event.runIndex
+                session?.let { it.lapIndex = event.runIndex }
+                session?.event("autocross",
+                    if (autoEngine?.course?.lapping == true)
+                        "lap ${event.runIndex} timing start (GPS)" else "timing start (GPS)",
+                    event.receivedNanos)
             }
             is AutoEvent.TimingFinished -> {
                 autoTimingFinishUtc = event.utcSeconds
+                if (event.durationSeconds > 0.0 &&
+                    event.durationSeconds < (bestLapSeconds ?: Double.MAX_VALUE)) {
+                    bestLapSeconds = event.durationSeconds
+                }
+                val lapping = autoEngine?.course?.lapping == true
                 session?.event("autocross",
-                    String.format(Locale.US, "timing finish %.3f s (GPS)", event.durationSeconds),
+                    String.format(Locale.US, "%s %.3f s (GPS)",
+                        if (lapping) "lap ${event.runIndex} finish" else "timing finish",
+                        event.durationSeconds),
                     event.receivedNanos)
                 lastAutoResult = String.format(Locale.US,
-                    "Run %d: %.3f s (GPS timing, not official)", event.runIndex, event.durationSeconds)
+                    "%s %d: %.3f s (GPS timing, not official)",
+                    if (lapping) "Lap" else "Run", event.runIndex, event.durationSeconds)
+                if (lapping) commitAutoRun() // a completed lap commits its own row
             }
             is AutoEvent.RecordingStopped -> {
                 session?.event("autocross", "recording stop at post-finish gate", event.receivedNanos)
@@ -1715,7 +1817,9 @@ class MainActivity : Activity() {
         }.isSuccess
         if (ok) {
             autoRunsCommitted++
-            session?.event("autocross", "run $status", SystemClock.elapsedRealtimeNanos())
+            session?.event("autocross",
+                "${if (autoEngine?.course?.lapping == true) "lap" else "run"} $status",
+                SystemClock.elapsedRealtimeNanos())
         } else {
             // Summary write failed: keep the run log itself, but do not claim a saved result.
             autoSummaryError = true
@@ -1812,7 +1916,7 @@ class MainActivity : Activity() {
         mapHiddenViews.forEach { (view, visibility) -> view.visibility = visibility }
         mapHiddenViews.clear()
         if (mapReady) map.evaluateJavascript("setPlacement(false)", null)
-        showAutoSetup()
+        showAutoSetup(setupLapping)
     }
 
     private fun useMapCenter() {
@@ -1842,27 +1946,36 @@ class MainActivity : Activity() {
         autoPanel.visibility = if (engine != null) View.VISIBLE else View.GONE
         if (engine == null) {
             autocrossButton.text = "START SESSION"
-            autoStatus.text = lastAutoResult ?: "Autocross: tap START SESSION to pick a track"
+            autoStatus.text = lastAutoResult ?: "No session — START SESSION to pick a track"
             autoStatus.setTextColor(muted)
             return
         }
         autocrossButton.text = "END SESSION"
+        val lapping = engine.course.lapping
+        stageButton.text = if (lapping) "START STINT" else "STAGE NOW"
         autoTitle.text = "● SESSION ACTIVE — ${autoSessionLabel ?: autoSession?.dir?.name ?: ""}"
-        autoStatus.text = "${autoRunsCommitted} run${if (autoRunsCommitted == 1) "" else "s"} recorded — tap for results"
+        autoStatus.text = "${autoRunsCommitted} " +
+            (if (lapping) "lap" else "run") + (if (autoRunsCommitted == 1) "" else "s") +
+            " recorded — tap for results"
         autoStatus.setTextColor(muted)
         val state = engine.state
         val phase = when {
-            pendingRunClose != null -> "Finalizing run $autoRunIndex — the next run arms when the camera settles"
-            state == AutocrossTiming.State.ARMED -> "Enter staging or tap STAGE NOW to start recording"
+            pendingRunClose != null -> "Finalizing — the next run arms when the camera settles"
+            state == AutocrossTiming.State.ARMED ->
+                if (lapping) "Cross Start/Finish to start lap 1 — or tap START STINT to open recording"
+                else "Enter staging or tap STAGE NOW to start recording"
             state == AutocrossTiming.State.RECORDING_PRE_START ->
-                "Recording — the timer starts when you cross START"
+                if (lapping) "Recording — lap 1 starts at Start/Finish"
+                else "Recording — the timer starts when you cross START"
             state == AutocrossTiming.State.TIMING ->
-                "Run $autoRunIndex in progress — cross FINISH to stop the clock"
+                if (lapping) "Lap $autoRunIndex in progress — cross Start/Finish to complete it"
+                else "Run $autoRunIndex in progress — cross FINISH to stop the clock"
             else -> "Recording stops after the finish buffer"
         }
         val warnings = buildList {
             if (!camera.state.connected) add("no camera")
-            if (state == AutocrossTiming.State.RECORDING_PRE_START && camera.state.connected) {
+            if ((state == AutocrossTiming.State.RECORDING_PRE_START ||
+                 (lapping && state == AutocrossTiming.State.TIMING)) && camera.state.connected) {
                 add(if (camera.state.recording) "CAMERA RECORDING" else "CAMERA STARTING")
             }
             if (cameraArbiter?.failed == true) add("CAMERA FAILED - tap camera status to retry")
@@ -1882,7 +1995,7 @@ class MainActivity : Activity() {
                 autoTimer.setTextColor(blue)
             }
             state == AutocrossTiming.State.RECORDING_PRE_START -> {
-                autoTimer.text = "STAGED"
+                autoTimer.text = if (lapping) "RECORDING" else "STAGED"
                 autoTimer.setTextColor(accent)
             }
             state == AutocrossTiming.State.TIMING -> {
@@ -1892,10 +2005,11 @@ class MainActivity : Activity() {
                 startLapTicker()
             }
             else -> {
-                autoTimer.text = "RUN $autoRunIndex DONE"
+                autoTimer.text = (if (lapping) "LAP " else "RUN ") + autoRunIndex + " DONE"
                 autoTimer.setTextColor(blue)
             }
         }
+        if (state != AutocrossTiming.State.TIMING) autoDelta.text = ""
     }
 
     // Camera

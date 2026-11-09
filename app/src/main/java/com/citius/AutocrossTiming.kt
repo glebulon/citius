@@ -45,7 +45,13 @@ data class Course(
     val staging: GeoPoint? = null,
     val stagingRadiusMeters: Double = 10.0,
     /** Optional split gates stored with the track; sectors are computed between consecutive gates. */
-    val sectors: List<TimingLine> = emptyList()
+    val sectors: List<TimingLine> = emptyList(),
+    /**
+     * True for circuit/track-day courses: [start] is the Start/Finish trap,
+     * laps chain continuously at each crossing, and recording runs until the
+     * session is ended. False keeps the autocross stage→start→finish flow.
+     */
+    val lapping: Boolean = false
 ) {
     init {
         require(stagingRadiusMeters.isFinite() && stagingRadiusMeters in 1.0..100.0) {
@@ -240,7 +246,7 @@ class AutocrossTiming(
         }
 
         val p = project(GeoPoint(fix.latitude, fix.longitude))
-        course.staging?.let { staging ->
+        if (!course.lapping) course.staging?.let { staging ->
             val s = project(staging)
             val inside = kotlin.math.hypot(p[0] - s[0], p[1] - s[1]) <= course.stagingRadiusMeters
             if (!inside) stagingLatch = false
@@ -285,7 +291,41 @@ class AutocrossTiming(
         for ((t, gateIndex) in crossings) {
             val utc = prevUtc + delta * t
             val nanos = prevNanos + ((fix.receivedNanos - prevNanos) * t).roundToLong()
-            when (state) {
+            if (course.lapping) {
+                // Track-day mode: the start gate is the Start/Finish trap. The
+                // first crossing opens the stint and starts lap 1; every later
+                // crossing closes the running lap and opens the next in one
+                // step. Nothing GPS-side stops recording — END SESSION does.
+                when (state) {
+                    State.ARMED -> when (gateIndex) {
+                        0 -> {
+                            runIndex++
+                            state = State.RECORDING_PRE_START
+                            events += AutoEvent.RecordingStarted(runIndex, utc, nanos)
+                        }
+                        1 -> {
+                            runIndex++
+                            state = State.TIMING
+                            timingStartUtc = utc
+                            events += AutoEvent.RecordingStarted(runIndex, utc, nanos)
+                            events += AutoEvent.TimingStarted(runIndex, utc, nanos)
+                        }
+                        else -> Unit
+                    }
+                    State.RECORDING_PRE_START -> if (gateIndex == 1) {
+                        state = State.TIMING
+                        timingStartUtc = utc
+                        events += AutoEvent.TimingStarted(runIndex, utc, nanos)
+                    }
+                    State.TIMING -> if (gateIndex == 1) {
+                        events += AutoEvent.TimingFinished(runIndex, utc, nanos, utc - timingStartUtc)
+                        runIndex++
+                        timingStartUtc = utc
+                        events += AutoEvent.TimingStarted(runIndex, utc, nanos)
+                    }
+                    State.RECORDING_POST_FINISH -> Unit
+                }
+            } else when (state) {
                 State.ARMED -> if (gateIndex == 0 && course.staging == null) {
                     runIndex++
                     state = State.RECORDING_PRE_START

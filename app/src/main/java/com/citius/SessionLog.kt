@@ -87,7 +87,7 @@ class SessionLog private constructor(
     private enum class Table(val file: String, val header: String) {
         NMEA("nmea.csv", "elapsed_ns,phone_utc_ms,sentence"),
         GPS_BYTES("gps-bytes.csv", "before_elapsed_ns,after_elapsed_ns,count,hex"),
-        GPS("gps.csv", "elapsed_ns,phone_utc_ms,gps_utc,latitude,longitude,speed_kmh,$ACCEL_COLUMNS"),
+        GPS("gps.csv", "elapsed_ns,phone_utc_ms,gps_utc,latitude,longitude,speed_kmh,${ACCEL_COLUMNS},lap"),
         OBD("obd.csv", "elapsed_ns,phone_utc_ms,pid,channel,value,unit,latency_ms"),
         CAMERA("camera.csv",
             "action,before_elapsed_ns,before_utc_ms,after_elapsed_ns,after_utc_ms,call_ms,outcome,detail"),
@@ -111,6 +111,14 @@ class SessionLog private constructor(
         private set
     @Volatile var error: String? = null
         private set
+    /**
+     * Current lap/run index within the session (1-based; 0 before timing
+     * starts). Written as the trailing `lap` column so every row can be
+     * attributed to a lap inside a single race-session log.
+     */
+    @Volatile var lapIndex = 0
+
+    private fun lapOrNull() = lapIndex.takeIf { it > 0 }
 
     init {
         enqueue {
@@ -162,7 +170,8 @@ class SessionLog private constructor(
             )
             write(
                 Table.GPS,
-                Csv.row(listOf(t, utc, fix.utc, fix.latitude, fix.longitude, fix.speedKmh) + accelFields)
+                Csv.row(listOf(t, utc, fix.utc, fix.latitude, fix.longitude, fix.speedKmh) +
+                    accelFields + lapOrNull())
             )
             val alt = fix.altitudeMeters ?: latestAltitudeMeters
             writeUnifiedCsv(
@@ -173,7 +182,7 @@ class SessionLog private constructor(
                         latestSatellites, latestHdop,
                         null, null, null, null, null,
                         null, null, null
-                    ) + accelFields + listOf(null, null, null, null)
+                    ) + accelFields + listOf(null, null, null, null, lapOrNull())
                 )
             )
         }
@@ -198,7 +207,7 @@ class SessionLog private constructor(
                     pid, it.field.label, it.value, it.field.unit, latency,
                     null, null, null,
                     null, null, null, null,
-                    null, null, null, null
+                    null, null, null, null, lapOrNull()
                 )
             )
         }
@@ -227,7 +236,7 @@ class SessionLog private constructor(
                 null, null, null, null, null,
                 action, outcome, detail,
                 null, null, null, null,
-                null, null, null, null
+                null, null, null, null, lapOrNull()
             )
         )
         enqueue {
@@ -258,7 +267,7 @@ class SessionLog private constructor(
                         null, null, null, null, null,
                         null, null, phase,
                         null, null, null, null,
-                        mediaTime, rttMs, null, null
+                        mediaTime, rttMs, null, null, lapOrNull()
                     )
                 )
             )
@@ -272,7 +281,8 @@ class SessionLog private constructor(
             "iso_utc" to Instant.ofEpochMilli(utcMs(loggedAtNs)), "source" to "camera_sync",
             "camera_action" to "clock_diagnostic", "camera_outcome" to value.status,
             "detail" to value.detail(phase), "camera_media_time" to value.raw,
-            "probe_rtt_ms" to fmt3(value.rttMs), "clock_uncertainty_ms" to fmt3(value.uncertaintyMs)
+            "probe_rtt_ms" to fmt3(value.rttMs), "clock_uncertainty_ms" to fmt3(value.uncertaintyMs),
+            "lap" to lapOrNull()
         )
         enqueue { writeUnifiedCsv(Csv.row(UNIFIED_CSV_HEADER.split(',').map { values[it] })) }
     }
@@ -298,7 +308,7 @@ class SessionLog private constructor(
                         null, null, null, null, null,
                         null, null, null,
                         null, null, null, null,
-                        null, null, gnssUtcMs, fmt3(uncertaintyMs)
+                        null, null, gnssUtcMs, fmt3(uncertaintyMs), lapOrNull()
                     )
                 )
             )
@@ -380,7 +390,7 @@ class SessionLog private constructor(
             "elapsed_ns,phone_utc_ms,iso_utc,source,gps_utc,latitude,longitude,altitude_m,speed_kmh,heading_deg," +
                 "satellites,hdop,obd_pid,obd_channel,obd_value,obd_unit,obd_latency_ms,camera_action,camera_outcome,detail," +
                 ACCEL_COLUMNS +
-                ",camera_media_time,probe_rtt_ms,gnss_utc_ms,clock_uncertainty_ms"
+                ",camera_media_time,probe_rtt_ms,gnss_utc_ms,clock_uncertainty_ms,lap"
 
         private fun fmt3(value: Double?) = value?.let { String.format(Locale.US, "%.3f", it) }
 

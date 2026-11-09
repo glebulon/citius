@@ -25,7 +25,7 @@ class AutocrossSessionTest {
         val session = create()
         assertTrue(session.dir.isDirectory)
         assertTrue(session.dir.parentFile == tmp.root)
-        assertTrue(session.dir.name.startsWith("autox-"))
+        assertTrue(session.dir.name.startsWith("race-"))
         assertTrue(File(session.dir, "course.txt").isFile)
         // No run files yet, but the session exists on disk.
         assertTrue(AutocrossSession.load(session.dir).runRecords().isEmpty())
@@ -35,9 +35,9 @@ class AutocrossSessionTest {
     fun trackNameJoinsTheFolderName() {
         val session = AutocrossSession.create(
             tmp.root, mapOf("track" to "Devens Lot"), course, PhoneStamp(1_000_000L, 0L))
-        assertTrue(session.dir.name.startsWith("autox-devens-lot-"))
-        // Untracked sessions keep the plain autox-<timestamp> name.
-        assertTrue(create().dir.name.matches(Regex("""autox-\d{8}-\d{6}""")))
+        assertTrue(session.dir.name.startsWith("race-devens-lot-"))
+        // Untracked sessions keep the plain race-<timestamp> name.
+        assertTrue(create().dir.name.matches(Regex("""race-\d{8}-\d{6}""")))
     }
 
     @Test
@@ -115,6 +115,27 @@ class AutocrossSessionTest {
         assertEquals(3, session.highestRunIndex())
         // A reloaded (resumed) session sees the same high-water mark.
         assertEquals(3, AutocrossSession.load(session.dir).highestRunIndex())
+    }
+
+    @Test
+    fun highestRunIndexCountsLapRowsSharingOneStem() {
+        val session = create()
+        // Lapping session: every lap is a row under the same stint stem.
+        session.commitRun("run-001", RunRecord(1, "run-001", 1L, 10.0, 55.5, 45.5, "completed"))
+        session.commitRun("run-001", RunRecord(5, "run-001", 2L, 60.0, 101.2, 41.2, "completed"))
+        assertEquals(5, session.highestRunIndex())
+        assertEquals(5, AutocrossSession.load(session.dir).highestRunIndex())
+    }
+
+    @Test
+    fun lappingFlagRoundTripsThroughCourseFile() {
+        val line = TimingLine(GeoPoint(42.0, -71.0), 90.0, 20.0)
+        val circuit = Course(line, line, 3.048, lapping = true)
+        val session = AutocrossSession.create(
+            tmp.root, emptyMap(), circuit, PhoneStamp(1_000_000L, 0L))
+        val loaded = AutocrossSession.loadCourse(session.dir)
+        assertEquals(circuit, loaded)
+        assertTrue(loaded!!.lapping)
     }
 
     @Test

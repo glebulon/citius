@@ -41,6 +41,7 @@ object SessionExport {
             .replace(Regex("[^a-z0-9]+"), "-").trim('-')
         if (slug.isEmpty()) return dirName
         val stamp = dirName.removePrefix(AutocrossSession.FOLDER_PREFIX)
+            .removePrefix(AutocrossSession.LEGACY_FOLDER_PREFIX)
         val label = "$slug-$stamp"
         return if (label.matches(SAFE_STEM)) label else dirName
     }

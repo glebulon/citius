@@ -80,7 +80,10 @@ class AutocrossSession private constructor(val dir: File) {
         val fromFiles = (dir.listFiles() ?: emptyArray())
             .mapNotNull { RUN_STEM.find(it.name)?.groupValues?.get(1)?.toIntOrNull() }
             .maxOrNull() ?: 0
-        return maxOf(runs, fromFiles)
+        // Lap rows share one stint stem, so the row index can outrun the stem
+        // number; run rows keep index == stem.
+        val fromRows = runRecords().maxOfOrNull { it.index } ?: 0
+        return maxOf(runs, maxOf(fromFiles, fromRows))
     }
 
     /** Records a finished run under its previously allocated [stem]. */
@@ -124,12 +127,14 @@ class AutocrossSession private constructor(val dir: File) {
         private val RUN_STEM = Regex("""run-(\d{3,})""")
         const val RUNS_CSV = "runs.csv"
         const val COURSE_FILE = "course.txt"
-        const val FOLDER_PREFIX = "autox-"
+        const val FOLDER_PREFIX = "race-"
+        /** Pre-0.8 autocross sessions still load, resume and sort by timestamp. */
+        const val LEGACY_FOLDER_PREFIX = "autox-"
 
         /** Creates a new flat session folder under [root]; never collides with an existing name. */
         fun create(root: File, metadata: Map<String, String>, course: Course, now: PhoneStamp = PhoneStamp.now()): AutocrossSession {
             // Mirror SessionLog.start: an armed track name joins the folder
-            // name (`autox-devens-20261108-163350`) so exports carry it too.
+            // name (`race-devens-20261108-163350`) so exports carry it too.
             val track = (metadata["track"] ?: "").lowercase(Locale.US)
                 .replace(Regex("[^a-z0-9]+"), "-").trim('-')
             val base = FOLDER_PREFIX + (if (track.isEmpty()) "" else "$track-") +
@@ -153,7 +158,7 @@ class AutocrossSession private constructor(val dir: File) {
 
         /** The `key=value` course block shared by `course.txt` and named track files. */
         fun courseText(course: Course): String = buildString {
-            append("format=autocross-session\n")
+            append("format=race-session\n")
             append("start_lat=${course.start.center.latitude}\n")
             append("start_lon=${course.start.center.longitude}\n")
             append("start_heading_deg=${course.start.headingDeg}\n")
@@ -168,6 +173,7 @@ class AutocrossSession private constructor(val dir: File) {
                 append("staging_lon=${it.longitude}\n")
             }
             append("staging_radius_m=${course.stagingRadiusMeters}\n")
+            append("lapping=${if (course.lapping) 1 else 0}\n")
             course.sectors.forEachIndexed { i, g ->
                 append("sector_${i}_lat=${g.center.latitude}\n")
                 append("sector_${i}_lon=${g.center.longitude}\n")
@@ -198,7 +204,8 @@ class AutocrossSession private constructor(val dir: File) {
                         TimingLine(GeoPoint(lat, lon),
                             d("sector_${i}_heading_deg") ?: 0.0,
                             d("sector_${i}_width_m") ?: 30.0)
-                    }.takeWhile { it != null }.map { it!! }.toList()
+                    }.takeWhile { it != null }.map { it!! }.toList(),
+                    d("lapping") == 1.0
                 )
             } catch (e: Exception) {
                 null

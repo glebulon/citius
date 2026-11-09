@@ -49,6 +49,7 @@ class SessionLogTest {
     fun writesTablesOnSharedMonotonicClock() {
         val log = SessionLog.start(tmp.root, mapOf("app" to "test"), PhoneStamp(1_000_000L, 5_000_000_000L))
         log.nmea(5_250_000_000L, "\$GPRMC,1,A*00")
+        log.lapIndex = 3
         log.fix(GpsFix(42.5, -71.25, 36.0, "123519.10", 6_000_000_000L))
         val rpm = ObdPids.all.first { it.pid == 0x0C }
         log.obd(ObdSample(rpm, ObdPids.decode(rpm, "41 0C 1A F8")!!, 7_000_000_000L, 42.0, null))
@@ -61,7 +62,7 @@ class SessionLogTest {
         assertTrue(File(log.dir, "session.txt").readText().contains("start_elapsed_ns=5000000000\napp=test"))
         assertEquals(listOf("elapsed_ns,phone_utc_ms,sentence", "5250000000,1000250,\"\$GPRMC,1,A*00\""),
             lines("nmea.csv"))
-        assertEquals("6000000000,1001000,123519.10,42.5,-71.25,36.0,,,,", lines("gps.csv")[1])
+        assertEquals("6000000000,1001000,123519.10,42.5,-71.25,36.0,,,,,3", lines("gps.csv")[1])
         val field = rpm.fields.first()
         assertEquals(Csv.row(listOf(7_000_000_000L, 1_002_000L, "0C", field.label, 1726.0, field.unit, "42.0")),
             lines("obd.csv")[1])
@@ -76,6 +77,7 @@ class SessionLogTest {
         assertEquals(SessionLog.UNIFIED_CSV_HEADER, unified[0])
         assertEquals(4, unified.size) // header + gps + obd + camera; log lines stay out of the CSV
         assertTrue(unified[1].contains(",gps,123519.10,42.5,-71.25,,36.0,"))
+        assertTrue(unified[1].endsWith(",3")) // trailing lap column
         assertTrue(unified[2].contains(",obd,,,,,,,,,0C,${field.label},1726.0,${field.unit},42.0,,,"))
         assertTrue(unified[3].contains(",camera,,,,,,,,,,,,,,startCapture,ok,"))
 
@@ -98,7 +100,7 @@ class SessionLogTest {
 
         val unified = log.csvFile.readLines()
         val headerColumns = unified[0].split(",").size
-        assertTrue(unified[0].endsWith(",camera_media_time,probe_rtt_ms,gnss_utc_ms,clock_uncertainty_ms"))
+        assertTrue(unified[0].endsWith(",camera_media_time,probe_rtt_ms,gnss_utc_ms,clock_uncertainty_ms,lap"))
         // Every row carries exactly as many fields as the header.
         for (line in unified.drop(1)) {
             assertEquals("row field count: $line", headerColumns,
@@ -109,10 +111,10 @@ class SessionLogTest {
         val clockRow = unified[3]
         assertTrue(clockRow.contains("9005000000"))
         assertTrue(clockRow.contains(",camera_clock,"))
-        assertTrue(clockRow.endsWith(",,,,start,,,,,42000000,10.000,,"))
+        assertTrue(clockRow.endsWith(",,,,start,,,,,42000000,10.000,,,"))
         val gnssRow = unified[4]
         assertTrue(gnssRow.contains(",gnss_clock,"))
-        assertTrue(gnssRow.endsWith(",,,,,,,,,,1793000000000,25.500"))
+        assertTrue(gnssRow.endsWith(",,,,,,,,,,1793000000000,25.500,"))
     }
 
     private object CsvForTest {
@@ -151,7 +153,7 @@ class SessionLogTest {
         assertEquals(
             listOf("elapsed_ns,phone_utc_ms,sentence", "5250000000,1000250,\"\$GPRMC,1,A*00\""),
             File(sessionDir, "run-001-nmea.csv").readLines())
-        assertEquals("6000000000,1001000,123519.10,42.5,-71.25,36.0,,,,",
+        assertEquals("6000000000,1001000,123519.10,42.5,-71.25,36.0,,,,,",
             File(sessionDir, "run-001-gps.csv").readLines()[1])
         // Legacy unprefixed names stay untouched inside the shared folder.
         assertTrue(!File(sessionDir, "nmea.csv").exists())

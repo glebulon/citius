@@ -50,8 +50,12 @@ object SessionStore {
     fun list(root: File): List<Info> =
         (root.listFiles { f -> f.isDirectory } ?: emptyArray())
             .map(::info)
-            // Strip the autox- prefix so sessions sort by timestamp, not name.
-            .sortedByDescending { it.name.removePrefix(AutocrossSession.FOLDER_PREFIX) }
+            // Strip the session prefix (race- and legacy autox-) so folders
+            // sort by timestamp, not name.
+            .sortedByDescending {
+                it.name.removePrefix(AutocrossSession.FOLDER_PREFIX)
+                    .removePrefix(AutocrossSession.LEGACY_FOLDER_PREFIX)
+            }
 
     fun info(dir: File): Info {
         val children = dir.listFiles { f -> f.isFile } ?: emptyArray()

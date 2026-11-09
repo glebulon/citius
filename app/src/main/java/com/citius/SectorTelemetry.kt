@@ -145,8 +145,11 @@ object SectorTelemetry {
         val laps = mutableListOf<TelemetryLap>()
         val invalid = File(dir, "invalid.txt").takeIf { it.isFile }
             ?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
+        // Laps share one stint stem, so lapping sessions mark rows invalid by
+        // index; run sessions keep stem-based marking.
+        val lapping = AutocrossSession.loadCourse(dir)?.lapping == true
         for (record in AutocrossSession.load(dir).runRecords()) {
-            if (record.stem in invalid) continue
+            if ((if (lapping) record.index.toString() else record.stem) in invalid) continue
             require(record.stem.matches(Regex("""run-\d{3,}"""))) { "Invalid run filename" }
             val file = File(dir, "${record.stem}.csv")
             if (!file.isFile) continue
@@ -154,7 +157,8 @@ object SectorTelemetry {
             val finish = record.timingFinishUtcSec
             val timed = record.status == "completed" && record.durationSeconds != null &&
                 start != null && finish != null && start.isFinite() && finish.isFinite() && finish > start
-            val label = "Run ${record.index}" + if (timed) "" else " (${record.status})"
+            val label = "${if (lapping) "Lap" else "Run"} ${record.index}" +
+                if (timed) "" else " (${record.status})"
             laps += file.bufferedReader().use {
                 readNative(it, "${dir.name}:${record.stem}", label,
                     if (timed) start else null, if (timed) finish else null)

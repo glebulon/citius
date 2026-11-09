@@ -111,6 +111,34 @@ class AutocrossTimingTest {
     }
 
     @Test
+    fun lappingChainsLapsAcrossStartFinishCrossings() {
+        val line = TimingLine(GeoPoint(0.001, 0.0), 90.0, 10.0)
+        val engine = AutocrossTiming(Course(line, line, 3.048, lapping = true))
+        // Lap 1: crossing the pre-start buffer opens the stint; the S/F line
+        // itself starts lap 1's clock.
+        val (first, utc1) = drive(engine, -20.0, 100.0, 43000.0)
+        assertEquals(
+            listOf(AutoEvent.RecordingStarted::class, AutoEvent.TimingStarted::class),
+            first.map { it::class })
+        assertTrue(first.all { it.runIndex == 1 })
+        assertEquals(AutocrossTiming.State.TIMING, engine.state)
+        // Drive back around and cross the line again: lap 1 closes, lap 2 opens.
+        nanos += 1_000_000_000L
+        val (second, utc2) = drive(engine, -20.0, 100.0, utc1 + 5.0)
+        assertEquals(
+            listOf(AutoEvent.TimingFinished::class, AutoEvent.TimingStarted::class),
+            second.map { it::class })
+        val finished = second[0] as AutoEvent.TimingFinished
+        assertEquals(1, finished.runIndex)
+        assertTrue(finished.durationSeconds > 0.0)
+        assertEquals(2, second[1].runIndex)
+        assertEquals(AutocrossTiming.State.TIMING, engine.state)
+        // No GPS-driven stop: the stint only ends on disarm.
+        engine.disarm()
+        assertEquals(AutocrossTiming.State.ARMED, engine.state)
+    }
+
+    @Test
     fun bufferGatesOffsetAroundTimingLines() {
         val engine = AutocrossTiming(course)
         // One coarse segment straddling the pre-start gate only.
