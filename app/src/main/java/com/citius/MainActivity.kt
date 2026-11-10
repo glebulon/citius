@@ -10,15 +10,16 @@ import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.text.SpannableString
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.location.LocationManager
 import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
-import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -47,59 +48,50 @@ class MainActivity : Activity() {
     private val cream = Color.rgb(247, 243, 227)
     private val muted = Color.rgb(168, 195, 184)
     private val accent = Color.rgb(232, 112, 69)
+    /** Blue sits on the blue-yellow axis protanopes see reliably; paired with a "+" so color is never the only cue. */
+    private val ACTION_BLUE = Color.rgb(90, 176, 255)
     private val good = Color.rgb(183, 232, 169)
     // Protanopia-safe state color: blue reads clearly where a red/green pair would not.
     private val blue = Color.rgb(96, 165, 250)
     private val handler = Handler(Looper.getMainLooper())
     private val oxanium by lazy { resources.getFont(R.font.oxanium) }
 
-    private lateinit var camera: InstaCamera
-    private var phoneCamera: PhoneCamera? = null
-    private var phoneCamEnabled = false
+    private val camera get() = recorder.camera
+    private val phoneCamera get() = recorder.phoneCamera
+    private val phoneCamEnabled get() = recorder.phoneCamEnabled
+    private val gpsClient get() = recorder.gpsClient
+    private val obdClient get() = recorder.obdClient
+    private val session get() = recorder.session
+    private val sessionStartNanos get() = recorder.sessionStartNanos
+    private val lastSavedSession get() = recorder.lastSavedSession
+    private val gpsName get() = recorder.gpsName
+    private val obdName get() = recorder.obdName
+    private val lastFixNanos get() = recorder.lastFixNanos
+    private val rejected get() = recorder.rejected
+    private val lastFix get() = recorder.lastFix
+    private val obdPids get() = recorder.obdPids
+    private val obdSamples get() = recorder.obdSamples
+    private val obdUnavailable get() = recorder.obdUnavailable
+    private val autoEngine get() = recorder.autoEngine
+    private val autoSession get() = recorder.autoSession
+    private val autoSessionLabel get() = recorder.autoSessionLabel
+    private val autoRunIndex get() = recorder.autoRunIndex
+    private val autoTimingStartNanos get() = recorder.autoTimingStartNanos
+    private val lastAutoResult get() = recorder.lastAutoResult
+    private val autoRunsCommitted get() = recorder.autoRunsCommitted
+    private val autoSummaryError get() = recorder.autoSummaryError
+    private val bestLapSeconds get() = recorder.bestLapSeconds
+    private val pendingRunClose get() = recorder.pendingRunClose
+    private val cameraArbiter get() = recorder.cameraArbiter
     private var pendingPhoneCamPermission = false
-    private var gpsClient: GpsClient? = null
-    private var obdClient: Elm327Client? = null
-    @Volatile private var session: SessionLog? = null
-    private var gnssClock: GnssClockReference? = null
-    private var sessionStartNanos = 0L
-    private var lastSavedSession: String? = null
-    private var gpsName = ""
-    private var obdName = ""
-
-    private var rateMeter = GpsRateMeter()
-    private var lastFixNanos = 0L
-    private var rejected = 0
-    private var lastFix: GpsFix? = null
     private var mapReady = false
-    private var obdPids: List<ObdPid> = emptyList()
-    private val obdSamples = HashMap<Int, ObdSample>()
-    private val obdUnavailable = HashSet<Int>()
-    private var obdRenderPending = false
     private var pendingPermissionAction: (() -> Unit)? = null
 
-    // Autocross
-    private var autoEngine: AutocrossTiming? = null
-    private var autoSession: AutocrossSession? = null
-    private var autoSessionLabel: String? = null
-    private var autoRunIndex = 0
-    private var autoRunStem: String? = null
-    private var autoRecordingStartNanos = 0L
-    private var autoTimingStartUtc: Double? = null
-    private var autoTimingStartNanos = 0L
-    private var autoTimingFinishUtc: Double? = null
-    private var lastAutoResult: String? = null
-    private var autoRunsCommitted = 0
-    private var autoSummaryError = false
-    /** Fastest completed lap/run in the active session; drives the live delta. */
-    private var bestLapSeconds: Double? = null
-    private var pendingRunClose: SessionLog? = null
-    private var runTimingSink: InstaCamera.TimingSink? = null
-    private var cameraArbiter: CameraReconciler? = null
     private var mapPickTarget: Int = 0 // 0 = none, 1 = start, 2 = finish
     private val mapHiddenViews = mutableListOf<Pair<View, Int>>()
     private var startDraft = GateDraft()
     private var finishDraft = GateDraft()
-    private var stagingDraft = GateDraft(width = "10")
+    private var stagingDraft = GateDraft(width = "20")
     private var bufferDraft = "3.048"
     /** Track-day (true) vs autocross (false) for the open setup dialog. */
     private var setupLapping = false
@@ -176,6 +168,7 @@ class MainActivity : Activity() {
 
     private val tick = object : Runnable {
         override fun run() {
+            if (!visible) return
             if (gpsClient != null && lastFixNanos != 0L &&
                 SystemClock.elapsedRealtimeNanos() - lastFixNanos > 2_000_000_000L) {
                 gpsRate.text = "GPS STALE - no valid fix for 2 seconds"
@@ -184,50 +177,110 @@ class MainActivity : Activity() {
             if (obdClient != null) renderObd()
             renderLog()
             if (autoEngine != null) renderAuto()
-            if (::camera.isInitialized) updateCameraDiagnostics()
+            updateCameraDiagnostics()
             renderEquipment()
             handler.postDelayed(this, 1000)
         }
     }
 
+    private lateinit var recorder: SessionService
+    private var bound = false
+    private var visible = false
+    private var screenBuilt = false
+    private val connection = object : android.content.ServiceConnection {
+        override fun onServiceConnected(name: android.content.ComponentName, binder: android.os.IBinder) {
+            recorder = (binder as SessionService.LocalBinder).service
+            if (!screenBuilt) {
+                buildScreen()
+                screenBuilt = true
+                handler.postDelayed(tick, 1000)
+            }
+            if (visible) attachRecorder()
+        }
+
+        override fun onServiceDisconnected(name: android.content.ComponentName) {
+            recreate()
+        }
+    }
+
+    private val recordingListener = object : SessionService.Listener {
+        override fun onChanged() { renderRecordingState() }
+        override fun onGps(event: NmeaEvent) { showNmea(event) }
+        override fun onMessage(text: String) { message(text) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildScreen()
-        camera = InstaCamera(application, ::renderCamera)
-        camera.diagnosticSink = { value, phase ->
-            (session ?: pendingRunClose)?.cameraDiagnostic(value, phase)
-        }
-        camera.events = { line -> (session ?: pendingRunClose)?.event("camera", line) }
-        camera.gpsProvider = {
-            lastFix?.let { fix ->
-                com.arashivision.sdk.camera.api.param.gps.GpsInfo(
-                    fix.latitude, fix.longitude, fix.altitudeMeters ?: 0.0,
-                    System.currentTimeMillis()
-                )
-            }
-        }
-        val phoneCam = PhoneCamera(application, ::renderPhoneCamera)
-        phoneCam.timing = InstaCamera.TimingSink { action, before, after, failure, detail ->
-            (session ?: pendingRunClose)?.camera(action, before, after, failure, detail)
-        }
-        phoneCam.events = { line -> (session ?: pendingRunClose)?.event("phonecam", line) }
+        setContentView(TextView(this).apply { text = "Connecting to recorder…" })
+        bound = bindService(Intent(this, SessionService::class.java), connection, BIND_AUTO_CREATE)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        if (::recorder.isInitialized && screenBuilt) attachRecorder()
+    }
+
+    private fun attachRecorder() {
+        recorder.listener = recordingListener
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, 1000)
+        phoneCamera?.attach(phonePreview)
         @Suppress("DEPRECATION")
-        phoneCam.rotation = {
+        phoneCamera?.rotation = {
             if (Build.VERSION.SDK_INT >= 30) display?.rotation ?: android.view.Surface.ROTATION_0
             else windowManager.defaultDisplay.rotation
         }
-        phoneCam.attach(phonePreview)
-        phoneCamera = phoneCam
-        if (getSharedPreferences("phonecam", MODE_PRIVATE).getBoolean("enabled", false) &&
-            checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            enablePhoneCam()
+        if (phoneCamEnabled && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            phonePreview.visibility = View.VISIBLE
+            phoneCamera?.enable()
         }
+        lastFix?.let { showNmea(NmeaEvent.Fix(it)) }
+        recorder.lastQuality?.let(::showNmea)
+        renderRecordingState()
+    }
+
+    override fun onStop() {
+        visible = false
+        if (::recorder.isInitialized) {
+            if (recorder.listener === recordingListener) {
+                recorder.listener = null
+                phoneCamera?.detach()
+            }
+        }
+        handler.removeCallbacks(tick)
+        handler.removeCallbacks(lapTicker)
+        lapTickActive = false
+        super.onStop()
+    }
+
+    private fun renderRecordingState() {
+        if (!screenBuilt) return
+        gpsButton.text = if (gpsClient != null) "DISCONNECT GPS" else "CONNECT GPS"
+        gpsStatus.text = recorder.gpsStatusText
+        obdButton.text = if (obdClient != null) "DISCONNECT OBD" else "CONNECT OBD"
+        obdStatus.text = recorder.obdStatusText
+        logButton.text = if (session != null) "STOP LOG" else "START LOG"
+        if (recorder.active) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         renderCamera(camera.state)
-        renderPhoneCamera(phoneCam.state)
+        renderPhoneCamera(phoneCamera?.state ?: PhoneCameraState())
         renderLog()
         renderAuto()
-        handler.postDelayed(tick, 1000)
+        if (autoEngine?.course !== renderedServiceCourse) updateMapCourse()
     }
+
+    private fun withRecordingPermissions(action: () -> Unit) {
+        withPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                pendingNotificationAction = action
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+            } else action()
+        }
+    }
+
+    private var pendingNotificationAction: (() -> Unit)? = null
 
     private fun buildScreen() {
         val root = android.widget.FrameLayout(this).apply {
@@ -497,14 +550,14 @@ class MainActivity : Activity() {
     }
 
     private fun enablePhoneCam() {
-        phoneCamEnabled = true
+        recorder.phoneCamEnabled = true
         getSharedPreferences("phonecam", MODE_PRIVATE).edit().putBoolean("enabled", true).apply()
         phonePreview.visibility = View.VISIBLE
         phoneCamera?.enable()
     }
 
     private fun disablePhoneCam() {
-        phoneCamEnabled = false
+        recorder.phoneCamEnabled = false
         getSharedPreferences("phonecam", MODE_PRIVATE).edit().putBoolean("enabled", false).apply()
         phoneCamera?.disable()
         phonePreview.visibility = View.GONE
@@ -512,15 +565,6 @@ class MainActivity : Activity() {
     }
 
     /** Starts phone video into this log's `<stem>.mp4`, if the phone cam is enabled. */
-    private fun startPhoneCapture(log: SessionLog) {
-        val cam = phoneCamera ?: return
-        if (!phoneCamEnabled) return
-        cam.start(log.videoFile)
-    }
-
-    private fun stopPhoneCapture() {
-        if (phoneCamEnabled) phoneCamera?.stop()
-    }
 
     private fun renderPhoneCamera(state: PhoneCameraState) {
         if (!::phoneStatus.isInitialized) return
@@ -528,12 +572,11 @@ class MainActivity : Activity() {
         phoneStatus.setTextColor(if (state.recording) accent else muted)
         phoneButton.text = if (state.enabled) "DISABLE" else "ENABLE"
         renderEquipment()
-        maybeFinalizeRunLog()
     }
 
     /** The main page's one-line equipment summary; details live on the setup page. */
     private fun renderEquipment() {
-        if (!::equipStatus.isInitialized || !::camera.isInitialized) return
+        if (!::equipStatus.isInitialized) return
         val gps = if (gpsClient != null) gpsName.ifEmpty { "GPS" } else "no GPS"
         val cam = when {
             camera.state.recording -> "${camera.state.name} REC"
@@ -553,79 +596,14 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (setupPage.visibility == View.VISIBLE) showMain() else super.onBackPressed()
+        if (screenBuilt && setupPage.visibility == View.VISIBLE) showMain() else super.onBackPressed()
     }
 
     // Logging session
 
-    private fun startLog() {
-        if (autoEngine != null) {
-            message("A session is armed. End it before starting a manual log.")
-            return
-        }
-        if (pendingRunClose != null) {
-            message("A previous log is still finalizing; wait for the camera to settle.")
-            return
-        }
-        if (session != null) return
-        // Open the log immediately (never after a camera wait) and bind the
-        // timing sink before requesting the start so every camera call is
-        // captured against this log.
-        val opened = openSessionLog() ?: return
-        camera.timing = InstaCamera.TimingSink(opened::camera)
-        camera.clock = { before, after, mediaTime, phase -> opened.cameraClock(before, after, mediaTime, phase) }
-        startGnssClockFor(opened)
-        startPhoneCapture(opened)
-        if (camera.state.connected && !camera.state.recording) {
-            arbiter().onCameraState(camera.state.busy, camera.state.recording)
-            arbiter().want(true)
-        }
-    }
+    private fun startLog() = withRecordingPermissions { recorder.startLog() }
 
-    private fun openSessionLog(): SessionLog? {
-        val root = LogFileProvider.sessionsRoot(this)
-        val log = try {
-            SessionLog.start(root, sessionMetadata())
-        } catch (error: Exception) {
-            message("Cannot start the log: ${error.message}")
-            return null
-        }
-        session = log
-        camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
-        sessionStartNanos = SystemClock.elapsedRealtimeNanos()
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        logButton.text = "STOP LOG"
-        renderLog()
-        return log
-    }
-
-    private fun stopLog() {
-        if (autoEngine != null) {
-            message("Autocross controls this run. Tap END SESSION to finish the session.")
-            return
-        }
-        val log = session ?: return
-        session = null
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        logButton.text = "START LOG"
-        pendingRunClose = log
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            arbiter().want(false) // queued behind any in-flight command
-        }
-        stopPhoneCapture()
-        maybeFinalizeRunLog()
-        renderLog()
-    }
-
-    private fun sessionMetadata(): Map<String, String> = mapOf(
-        "app" to "Citius ${packageManager.getPackageInfo(packageName, 0).versionName}",
-        "phone" to "${Build.MANUFACTURER} ${Build.MODEL}",
-        "android" to Build.VERSION.RELEASE,
-        "gps" to gpsName.ifEmpty { "not connected" },
-        "obd" to obdName.ifEmpty { "not connected" },
-        "camera" to camera.state.name.ifEmpty { "not connected" },
-        "phone_camera" to if (phoneCamEnabled) "phone built-in camera" else "not used"
-    )
+    private fun stopLog() = recorder.stopLog()
 
     private fun renderLog() {
         val saved = LogFileProvider.sessionsRoot(this).listFiles { it.isDirectory }?.size ?: 0
@@ -690,6 +668,8 @@ class MainActivity : Activity() {
     private fun showSessionManager(sessions: List<SessionStore.Info>, checked: BooleanArray) {
         val items = sessions.map {
             "${it.name}   ${SessionStore.formatSize(it.sizeBytes)}" +
+                (if (it.videos.isEmpty()) "" else
+                    "  + phone video ${SessionStore.formatSize(it.videoBytes)} (shared separately)") +
                 if (it.hasData) "" else "  (incomplete)"
         }.toTypedArray()
         AlertDialog.Builder(this)
@@ -760,7 +740,7 @@ class MainActivity : Activity() {
     private fun deleteSessions(dirs: List<File>) {
         val root = LogFileProvider.sessionsRoot(this)
         val failed = dirs.count { !SessionStore.delete(root, it) }
-        if (dirs.any { it.name == lastSavedSession }) lastSavedSession = null
+        if (dirs.any { it.name == lastSavedSession }) recorder.lastSavedSession = null
         renderLog()
         if (failed > 0) message("Could not delete $failed session${if (failed == 1) "" else "s"}.")
     }
@@ -1032,97 +1012,16 @@ class MainActivity : Activity() {
 
     // GPS
 
-    private fun connectGps(device: BluetoothDevice) {
-        disconnectGps()
-        rateMeter = GpsRateMeter()
-        rejected = 0
-        lastFixNanos = 0
-        lastFix = null
-        gpsName = device.name ?: device.address
-        lateinit var client: BluetoothGpsClient
-        client = BluetoothGpsClient(device,
-            { status ->
-                session?.event("gps", status)
-                runOnUiThread { if (gpsClient === client) gpsStatus.text = "GPS / $status" }
-            },
-            { line, received ->
-                session?.nmea(received, line)
-                NmeaParser.parse(line, received)?.let { handleGpsEvent(client, it) }
-            },
-            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
-                { before, after, bytes, count -> session?.gpsBytes(before, after, bytes, count) }
-            else null
-        )
-        gpsClient = client
-        gpsButton.text = "DISCONNECT GPS"
-        client.connect()
-    }
+    private fun connectGps(device: BluetoothDevice) = recorder.connectGps(device)
 
-    private fun connectInternalGps() {
-        disconnectGps()
-        rateMeter = GpsRateMeter()
-        rejected = 0
-        lastFixNanos = 0
-        lastFix = null
-        gpsName = "Phone GPS (internal)"
-        val manager = getSystemService(LocationManager::class.java)
-        if (manager == null) {
-            message("This phone does not have a location service.")
-            return
-        }
-        lateinit var client: InternalGpsClient
-        client = InternalGpsClient(manager,
-            { status ->
-                session?.event("gps", status)
-                runOnUiThread { if (gpsClient === client) gpsStatus.text = "GPS / $status" }
-            },
-            { event -> handleGpsEvent(client, event) })
-        gpsClient = client
-        gpsButton.text = "DISCONNECT GPS"
-        client.connect()
-    }
-
-    private fun handleGpsEvent(client: GpsClient, event: NmeaEvent) {
-        // Always serialized on the main thread: engine decisions and run-log
-        // writes happen here so the fix that opens a run is logged after the
-        // run log exists, and the fix that stops it lands before close. The
-        // autoEngine check belongs here too so arm/end races cannot drop a
-        // fix or write into the wrong log.
-        runOnUiThread {
-            if (gpsClient !== client) return@runOnUiThread
-            if (autoEngine != null) {
-                handleAutoGpsEvent(event)
-            } else {
-                val log = session
-                if (event is NmeaEvent.Fix) log?.fix(event.value)
-                if (event is NmeaEvent.Quality) log?.quality(event)
-            }
-            showNmea(event)
-        }
-    }
-
-    private fun handleAutoGpsEvent(event: NmeaEvent) {
-        val engine = autoEngine ?: return
-        if (event is NmeaEvent.Fix) {
-            if (pendingRunClose != null) return // wait for camera finalization before the next run
-            val deferred = ArrayList<AutoEvent>()
-            for (e in engine.feed(event.value)) {
-                if (e is AutoEvent.RecordingStarted) openAutoRun(e) else deferred += e
-            }
-            session?.fix(event.value)
-            deferred.forEach(::onAutoEvent)
-        }
-        if (event is NmeaEvent.Quality) session?.quality(event)
-    }
+    private fun connectInternalGps() = recorder.connectInternalGps()
 
     private fun showNmea(event: NmeaEvent) {
         when (event) {
             is NmeaEvent.Fix -> {
                 val fix = event.value
-                lastFix = fix
-                lastFixNanos = fix.receivedNanos
                 coordinates.text = String.format(Locale.US, "%.6f, %.6f", fix.latitude, fix.longitude)
-                val rate = rateMeter.add(fix)
+                val rate = recorder.lastRate
                 gpsRate.text = when {
                     rate == null -> "Measuring GPS sample rate..."
                     rate.timestampHz == null -> String.format(Locale.US,
@@ -1136,9 +1035,6 @@ class MainActivity : Activity() {
             is NmeaEvent.Quality -> gpsQuality.text = "FIX ${event.fixType}  |  SAT ${event.satellites ?: "--"}" +
                 "  |  HDOP ${event.hdop ?: "--"}  |  REJECTED $rejected"
             is NmeaEvent.Invalid -> {
-                rejected++
-                session?.event("gps",
-                    "nmea rejected: ${event.reason}" + (event.raw?.let { " | $it" } ?: ""))
                 gpsStatus.text = "GPS / ${event.reason}"
             }
         }
@@ -1148,15 +1044,7 @@ class MainActivity : Activity() {
         if (mapReady) map.evaluateJavascript("addGpsFix(${fix.latitude},${fix.longitude})", null)
     }
 
-    private fun disconnectGps() {
-        gpsClient?.disconnect()
-        gpsClient = null
-        gpsName = ""
-        if (::gpsButton.isInitialized) {
-            gpsButton.text = "CONNECT GPS"
-            gpsStatus.text = "GPS / NOT CONNECTED"
-        }
-    }
+    private fun disconnectGps() = recorder.disconnectGps()
 
     // Autocross
 
@@ -1169,7 +1057,7 @@ class MainActivity : Activity() {
             message("The camera is already recording or busy; a session cannot take control of it.")
             return
         }
-        showTrackPicker()
+        withRecordingPermissions { showTrackPicker() }
     }
 
     /** Session start = pick a named track or create a new one (RaceChrono flow). */
@@ -1182,13 +1070,29 @@ class MainActivity : Activity() {
                 SectorAnalysis.meters(GeoPoint(it.latitude, it.longitude), t.course.start.center)
             }
         } ?: all
-        val items = tracks.map { t ->
+        // Tracks are bold white names; actions are accent-colored with a "+" so the two never read alike.
+        val trackItems = tracks.map { t ->
+            val label = SpannableStringBuilder(t.name)
+            label.setSpan(StyleSpan(Typeface.BOLD), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            label.setSpan(ForegroundColorSpan(Color.WHITE), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            label.setSpan(RelativeSizeSpan(1.1f), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             fix?.let {
-                String.format(Locale.US, "%s  (%.1f km to start)", t.name,
+                val from = label.length
+                label.append(String.format(Locale.US, "\n%.1f km to start",
                     SectorAnalysis.meters(GeoPoint(it.latitude, it.longitude),
-                        t.course.start.center) / 1000)
-            } ?: t.name
-        }.toTypedArray() + "Resume session..." + "New track day..." + "New autocross course..."
+                        t.course.start.center) / 1000))
+                label.setSpan(ForegroundColorSpan(Color.LTGRAY), from, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                label.setSpan(RelativeSizeSpan(0.8f), from, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            label as CharSequence
+        }
+        val actionItems = listOf("Resume session...", "New track day...", "New autocross course...").map {
+            SpannableString("+  $it").apply {
+                setSpan(ForegroundColorSpan(ACTION_BLUE), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(RelativeSizeSpan(0.9f), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } as CharSequence
+        }
+        val items = (trackItems + actionItems).toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(if (tracks.isEmpty()) "No saved tracks — create one" else "Select track")
             .setItems(items) { _, index ->
@@ -1231,44 +1135,7 @@ class MainActivity : Activity() {
      * selection needed — and run numbering continues after the highest stem
      * already on disk.
      */
-    private fun resumeAutocross(info: SessionStore.Info) {
-        if (autoEngine != null || session != null || pendingRunClose != null) {
-            message("A log or session is already active.")
-            return
-        }
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            message("The camera is already recording or busy; the session cannot take control of it.")
-            return
-        }
-        val course = AutocrossSession.loadCourse(info.dir) ?: run {
-            message("${info.dir.name} has no course.txt — it cannot be resumed.")
-            return
-        }
-        val auto = AutocrossSession.load(info.dir)
-        val highest = auto.highestRunIndex()
-        autoSession = auto
-        autoSessionLabel = info.displayName
-        autoEngine = AutocrossTiming(course, initialRunIndex = highest)
-        autoRunIndex = highest
-        autoRunStem = null
-        autoRunsCommitted = auto.runRecords().size
-        bestLapSeconds = auto.runRecords().mapNotNull { it.durationSeconds }.minOrNull()
-        autoSummaryError = false
-        autoTimingStartUtc = null
-        autoTimingStartNanos = 0L
-        autoTimingFinishUtc = null
-        lastAutoResult = null
-        pendingRunClose = null
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        updateMapCourse()
-        renderAuto()
-        freshFix()?.let { handleAutoGpsEvent(NmeaEvent.Fix(it)) }
-        message("Resumed ${info.displayName} — ${autoRunsCommitted} " +
-            "${if (course.lapping) "lap" else "run"}${if (autoRunsCommitted == 1) "" else "s"} on " +
-            "file, course loaded from the session. " +
-            if (course.lapping) "Cross Start/Finish to continue lapping, or tap START STINT to " +
-                "open a new stint." else "Enter staging or tap STAGE NOW to start the next run.")
-    }
+    private fun resumeAutocross(info: SessionStore.Info) = recorder.resumeAutocross(info)
 
     private fun showDeleteTrack(tracks: List<TrackStore.Track>) {
         if (tracks.isEmpty()) { message("No saved tracks to delete."); return }
@@ -1332,7 +1199,7 @@ class MainActivity : Activity() {
             p.getString("start_heading", "")!!, p.getString("start_width", "10")!!)
         finishDraft = GateDraft(point("finish_lat", "finish_lon"),
             p.getString("finish_heading", "")!!, p.getString("finish_width", "10")!!)
-        stagingDraft = GateDraft(width = p.getString("staging_width", "10")!!)
+        stagingDraft = GateDraft(width = p.getString("staging_width", "20")!!)
         bufferDraft = p.getString("buffer", "3.048")!!
     }
 
@@ -1354,11 +1221,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun freshFix(): GpsFix? {
-        val fix = lastFix
-        if (fix == null || SystemClock.elapsedRealtimeNanos() - lastFixNanos > 2_000_000_000L) return null
-        return fix
-    }
+    private fun freshFix(): GpsFix? = recorder.freshFix()
 
     private val setupEdits = HashMap<String, EditText>()
 
@@ -1544,7 +1407,7 @@ class MainActivity : Activity() {
                 null
             }
         }
-        val stagingRadius = stagingDraft.width.toDoubleOrNull()?.takeIf { it in 1.0..100.0 } ?: 10.0
+        val stagingRadius = stagingDraft.width.toDoubleOrNull()?.takeIf { it in 1.0..100.0 } ?: 20.0
         // Staging is always derived: the whole circle sits behind the pre-start
         // buffer gate, so a staged car must cross START forward before FINISH.
         val staging = run {
@@ -1592,47 +1455,12 @@ class MainActivity : Activity() {
 
     /** Creates the autocross session folder and arms the timing engine. */
     private fun beginAutoSession(course: Course, description: String, trackName: String?): Boolean {
-        val root = LogFileProvider.sessionsRoot(this)
-        val metadata = if (trackName == null) sessionMetadata()
-            else sessionMetadata() + ("track" to trackName)
-        val auto = try {
-            AutocrossSession.create(root, metadata, course)
-        } catch (error: Exception) {
-            message("Cannot create the session: ${error.message}")
-            return false
+        val started = recorder.beginAutoSession(course, description, trackName)
+        if (started) {
+            setupDialog?.dismiss()
+            saveCourseDrafts()
         }
-        setupDialog?.dismiss()
-        saveCourseDrafts()
-        autoSession = auto
-        autoSessionLabel = auto.dir.name
-        autoEngine = AutocrossTiming(course)
-        autoRunIndex = 0
-        autoRunStem = null
-        autoRunsCommitted = 0
-        bestLapSeconds = null
-        autoSummaryError = false
-        autoTimingStartUtc = null
-        autoTimingFinishUtc = null
-        lastAutoResult = null
-        pendingRunClose = null
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        updateMapCourse()
-        renderAuto()
-        freshFix()?.let { handleAutoGpsEvent(NmeaEvent.Fix(it)) }
-        message(
-            if (course.lapping)
-                "Session armed in ${auto.dir.name} with $description. Recording opens at the " +
-                    "first Start/Finish crossing (or tap START STINT to start in the pits); each " +
-                    "crossing ends a lap and starts the next. Recording runs until END SESSION. " +
-                    "Times are GPS-derived estimates, not official timing."
-            else
-                "Autocross armed in ${auto.dir.name} with $description. Enter staging or tap " +
-                    "STAGE NOW to start recording before your run. The timer starts only at START; the " +
-                    "session stays armed until END SESSION. Times are GPS-derived estimates, not " +
-                    "official timing." +
-                    if (trackName == null)
-                        " Staging was auto-placed before the start line." else "")
-        return true
+        return started
     }
 
     /** Offer to store a freshly-created course as a reusable named track. */
@@ -1664,180 +1492,13 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun endAutocross() {
-        val runLog = session
-        if (runLog != null && autoSession != null) commitAutoRun()
-        if (runLog != null) scheduleLogClose(runLog)
-        autoEngine = null
-        lastSavedSession = autoSession?.dir?.name
-        autoSession = null
-        autoSessionLabel = null
-        autoRunStem = null
-        bestLapSeconds = null
-        if (session == null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        updateMapCourse()
-        renderLog()
-        renderAuto()
-    }
+    private fun endAutocross() = recorder.endAutocross()
 
-    private fun arbiter(): CameraReconciler = cameraArbiter ?: CameraReconciler(
-        issueStart = { settled ->
-            (session ?: pendingRunClose)?.event("camera", "reconciler: start requested")
-            try {
-                camera.startRecording(afterAttempt = {
-                    settled()
-                    maybeFinalizeRunLog()
-                })
-            } catch (error: IllegalStateException) {
-                settled()
-            }
-        },
-        issueStop = { settled ->
-            (session ?: pendingRunClose)?.event("camera", "reconciler: stop requested")
-            try {
-                camera.stopRecording {
-                    settled()
-                    maybeFinalizeRunLog()
-                }
-            } catch (error: IllegalStateException) {
-                settled()
-            }
-        }
-    ).also { cameraArbiter = it }
+    private fun arbiter(): CameraReconciler = recorder.arbiter()
 
-    private fun openAutoRun(event: AutoEvent.RecordingStarted) {
-        val auto = autoSession ?: return
-        val stem = auto.nextRunStem()
-        val lapping = autoEngine?.course?.lapping == true
-        val log = try {
-            SessionLog.startRun(auto.dir, stem,
-                sessionMetadata() + mapOf("run" to stem,
-                    "mode" to if (lapping) "race" else "autocross"))
-        } catch (error: Exception) {
-            message("Cannot open run log: ${error.message}")
-            endAutocross()
-            return
-        }
-        autoRunIndex = event.runIndex
-        autoRunStem = stem
-        autoRecordingStartNanos = event.receivedNanos
-        autoTimingStartUtc = null
-        autoTimingStartNanos = 0L
-        autoTimingFinishUtc = null
-        session = log
-        log.lapIndex = event.runIndex
-        camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
-        sessionStartNanos = SystemClock.elapsedRealtimeNanos()
-        log.event("autocross",
-            if (lapping) "$stem recording started — lap ${event.runIndex} begins at Start/Finish"
-            else "$stem recording started before timed run", event.receivedNanos)
-        startPhoneCapture(log)
-        if (!camera.state.connected) {
-            log.event("camera", "No camera connected; run logged without video")
-        } else {
-            // Install the timing sink before issuing the start command so every
-            // camera call is captured against this run's log.
-            val sink = InstaCamera.TimingSink { action, before, after, failure, detail ->
-                log.camera(action, before, after, failure, detail)
-            }
-            runTimingSink = sink
-            camera.timing = sink
-            camera.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
-            arbiter().onCameraState(camera.state.busy, camera.state.recording)
-            arbiter().want(true)
-        }
-        startGnssClockFor(log)
-        renderAuto()
-    }
-
-    private fun stageNow() {
-        val engine = autoEngine ?: return
-        if (pendingRunClose != null || session != null) return
-        val fix = freshFix() ?: run { message("Connect GPS before staging a run."); return }
-        val utc = GpsAccelTracker.utcSeconds(fix.utc) ?: return
-        engine.stage(utc, SystemClock.elapsedRealtimeNanos())?.let {
-            openAutoRun(it)
-            session?.fix(fix)
-        }
-    }
-
-    private fun onAutoEvent(event: AutoEvent) {
-        when (event) {
-            is AutoEvent.RecordingStarted -> Unit // handled eagerly in handleAutoGpsEvent
-            is AutoEvent.TimingStarted -> {
-                autoTimingStartUtc = event.utcSeconds
-                autoTimingStartNanos = event.receivedNanos
-                autoTimingFinishUtc = null // new lap/run clears the previous finish
-                autoRunIndex = event.runIndex
-                session?.let { it.lapIndex = event.runIndex }
-                session?.event("autocross",
-                    if (autoEngine?.course?.lapping == true)
-                        "lap ${event.runIndex} timing start (GPS)" else "timing start (GPS)",
-                    event.receivedNanos)
-            }
-            is AutoEvent.TimingFinished -> {
-                autoTimingFinishUtc = event.utcSeconds
-                if (event.durationSeconds > 0.0 &&
-                    event.durationSeconds < (bestLapSeconds ?: Double.MAX_VALUE)) {
-                    bestLapSeconds = event.durationSeconds
-                }
-                val lapping = autoEngine?.course?.lapping == true
-                session?.event("autocross",
-                    String.format(Locale.US, "%s %.3f s (GPS)",
-                        if (lapping) "lap ${event.runIndex} finish" else "timing finish",
-                        event.durationSeconds),
-                    event.receivedNanos)
-                lastAutoResult = String.format(Locale.US,
-                    "%s %d: %.3f s (GPS timing, not official)",
-                    if (lapping) "Lap" else "Run", event.runIndex, event.durationSeconds)
-                if (lapping) commitAutoRun() // a completed lap commits its own row
-            }
-            is AutoEvent.RecordingStopped -> {
-                session?.event("autocross", "recording stop at post-finish gate", event.receivedNanos)
-                commitAutoRun()
-                session?.let(::scheduleLogClose)
-            }
-        }
-        renderAuto()
-    }
-
-    private fun commitAutoRun() {
-        val auto = autoSession ?: return
-        // The stem allocated when the run log opened — not derived from the
-        // run index, so resumed/orphaned numbering can never mislabel a row.
-        val stem = autoRunStem ?: "run-%03d".format(Locale.US, autoRunIndex)
-        val status = if (autoTimingFinishUtc != null) "completed" else "aborted"
-        val ok = runCatching {
-            auto.commitRun(stem, RunRecord(
-                autoRunIndex, stem, autoRecordingStartNanos,
-                autoTimingStartUtc, autoTimingFinishUtc,
-                if (autoTimingStartUtc != null && autoTimingFinishUtc != null)
-                    autoTimingFinishUtc!! - autoTimingStartUtc!! else null,
-                status))
-        }.isSuccess
-        if (ok) {
-            autoRunsCommitted++
-            session?.event("autocross",
-                "${if (autoEngine?.course?.lapping == true) "lap" else "run"} $status",
-                SystemClock.elapsedRealtimeNanos())
-        } else {
-            // Summary write failed: keep the run log itself, but do not claim a saved result.
-            autoSummaryError = true
-            session?.event("autocross", "WARNING: runs.csv write failed for $stem",
-                SystemClock.elapsedRealtimeNanos())
-        }
-    }
+    private fun stageNow() = recorder.stageNow()
 
     /** Moves [log] to pending-close and stops the camera; closes once fully settled. */
-    private fun scheduleLogClose(log: SessionLog) {
-        pendingRunClose = log
-        if (session === log) session = null
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            arbiter().want(false)
-        }
-        stopPhoneCapture()
-        maybeFinalizeRunLog()
-    }
 
     /**
      * Closes the pending log once the camera has fully settled — no in-flight
@@ -1845,29 +1506,13 @@ class MainActivity : Activity() {
      * rearms the engine. A failed stop leaves [pendingRunClose] in place so
      * the next run cannot arm on a still-recording camera.
      */
-    private fun maybeFinalizeRunLog() {
-        val closing = pendingRunClose ?: return
-        if (cameraArbiter?.inFlight == true) return
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) return
-        if (phoneCamera?.state?.let { it.recording || it.busy } == true) return
-        pendingRunClose = null
-        val sink = runTimingSink
-        runTimingSink = null
-        if (camera.timing === sink) {
-            camera.timing = null
-            camera.clock = null
-        }
-        gnssClock?.stop()
-        gnssClock = null
-        cameraArbiter?.want(null) // release control; must not stop a future manual recording
-        closing.close()
-        lastSavedSession = closing.dir.name
-        autoEngine?.breakContinuity()
-        renderLog()
-        renderAuto()
-    }
 
-    private fun updateMapCourse() = showCourseOnMap(autoEngine?.course)
+    private var renderedServiceCourse: Course? = null
+
+    private fun updateMapCourse() {
+        renderedServiceCourse = autoEngine?.course
+        showCourseOnMap(renderedServiceCourse)
+    }
 
     private fun showCourseOnMap(course: Course?) {
         if (!mapReady) return
@@ -1907,7 +1552,10 @@ class MainActivity : Activity() {
         val draft = if (mapPickTarget == 1) startDraft else finishDraft
         val point = draft.point
         map.evaluateJavascript("editGate(${point?.latitude ?: "null"},${point?.longitude ?: "null"}," +
-            "${draft.heading.toDoubleOrNull() ?: 0.0},${draft.width.toDoubleOrNull() ?: 10.0},false,$mapPickTarget)", null)
+            "${draft.heading.toDoubleOrNull() ?: 0.0},${draft.width.toDoubleOrNull() ?: 10.0},false,$mapPickTarget," +
+            (if (mapPickTarget == 1 && !setupLapping)
+                "${stagingDraft.width.toDoubleOrNull() ?: 20.0},${bufferDraft.toDoubleOrNull() ?: 3.048}"
+            else "null,3.048") + ")", null)
     }
 
     private fun cancelMapPick() {
@@ -1925,11 +1573,12 @@ class MainActivity : Activity() {
         map.evaluateJavascript("gateSelection()") { value ->
             val parts = value?.removeSurrounding("\"")?.split(",")
             val selection = runCatching {
-                require(parts?.size == 4)
+                require(parts?.size == 4 || parts?.size == 5)
                 val draft = if (target == 1) startDraft else finishDraft
                 draft.point = GeoPoint(parts!![0].toDouble(), parts[1].toDouble())
                 draft.heading = parts[2]
                 draft.width = parts[3]
+                if (parts.size == 5 && target == 1) stagingDraft.width = parts[4]
             }
             if (selection.isFailure) { message("Could not read the map selection."); return@evaluateJavascript }
             // The map owns these values now; discard the dismissed dialog's stale fields.
@@ -2019,8 +1668,6 @@ class MainActivity : Activity() {
     private var diagnosticCheckButton: Button? = null
     private var diagnosticSetButton: Button? = null
     private var diagnosticWifiButton: Button? = null
-    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
-    private var wifiAutoRequested = false
 
     private fun showCameraDiagnostics() {
         cameraDiagnosticsDialog?.dismiss()
@@ -2097,50 +1744,9 @@ class MainActivity : Activity() {
      * one-time approval sheet) → bind our process to that network → SDK WiFi
      * device takes over the command channel.
      */
-    private fun switchCameraToWifi() {
-        if (Build.VERSION.SDK_INT < 29) {
-            message("WiFi transport needs Android 10 or newer")
-            return
-        }
-        runCommand {
-            camera.enableCameraWifi { ssid, pwd ->
-                requestCameraNetwork(ssid, pwd)
-            }
-        }
-    }
+    private fun switchCameraToWifi() = recorder.switchCameraToWifi()
 
-    private fun requestCameraNetwork(ssid: String, pwd: String) {
-        val specifier = WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
-            if (pwd.isNotEmpty()) setWpa2Passphrase(pwd)
-        }.build()
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .setNetworkSpecifier(specifier)
-            .build()
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                cm.bindProcessToNetwork(network)
-                runCommand { camera.connectOverWiFi(network.networkHandle) }
-            }
-            override fun onUnavailable() {
-                runOnUiThread { message("Could not join camera WiFi ($ssid)") }
-            }
-            override fun onLost(network: Network) {
-                cm.bindProcessToNetwork(null)
-            }
-        }
-        wifiCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
-        wifiCallback = callback
-        cm.requestNetwork(request, callback)
-    }
-
-    private fun releaseWifiJoin() {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        runCatching { cm.bindProcessToNetwork(null) }
-        wifiCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
-        wifiCallback = null
-    }
+    private fun releaseWifiJoin() = recorder.releaseWifiJoin()
 
     private fun cameraClicked() {
         val state = camera.state
@@ -2178,80 +1784,13 @@ class MainActivity : Activity() {
         cameraStatus.text = "CAMERA / $prefix${state.status}" +
             if (state.connected) " | ${state.clockStatus}" else ""
         cameraStatus.setTextColor(if (state.recording) accent else muted)
-        session?.event("camera", cameraStatus.text.toString())
         updateCameraDiagnostics()
-        cameraArbiter?.onCameraState(state.busy, state.recording)
-        // Auto-upgrade BLE to WiFi: the preview-stream clock feed and fast
-        // commands both need WiFi, and the manual transport button only did
-        // this step anyway.
-        if (!state.connected) wifiAutoRequested = false
-        else if (!state.wifi && !state.busy && !wifiAutoRequested &&
-            Build.VERSION.SDK_INT >= 29) {
-            wifiAutoRequested = true
-            switchCameraToWifi()
-        }
         renderEquipment()
-        maybeFinalizeRunLog()
     }
 
     // OBD
 
-    private fun connectObd(device: BluetoothDevice) {
-        disconnectObd()
-        obdPids = emptyList()
-        obdSamples.clear()
-        obdUnavailable.clear()
-        obdValues.text = "Waiting for supported PIDs..."
-        obdName = device.name ?: device.address
-        lateinit var client: Elm327Client
-        client = Elm327Client(device, object : Elm327Client.Listener {
-            override fun onStatus(status: String) {
-                session?.event("obd", status)
-                runOnUiThread { if (obdClient === client) obdStatus.text = "OBD-II / $status" }
-            }
-
-            override fun onConnected(info: ObdAdapterInfo) {
-                session?.event("obd", "${info.adapter} | ${info.protocol} | PIDs " +
-                    info.pids.joinToString(" ") { "%02X".format(it.pid) })
-                runOnUiThread {
-                    if (obdClient !== client) return@runOnUiThread
-                    obdName = "${device.name ?: device.address} | ${info.adapter} | ${info.protocol}"
-                    obdPids = info.pids.sortedWith(compareBy({ it.rate.ordinal }, { it.pid }))
-                    renderObd()
-                }
-            }
-
-            override fun onSample(sample: ObdSample) {
-                session?.obd(sample)
-                runOnUiThread {
-                    if (obdClient !== client) return@runOnUiThread
-                    obdSamples[sample.pid.pid] = sample
-                    scheduleObdRender()
-                }
-            }
-
-            override fun onPidUnavailable(pid: ObdPid, reason: String) {
-                session?.event("obd", "PID %02X dropped: %s".format(pid.pid, reason))
-                runOnUiThread {
-                    if (obdClient !== client) return@runOnUiThread
-                    obdUnavailable += pid.pid
-                    renderObd()
-                }
-            }
-        })
-        obdClient = client
-        obdButton.text = "DISCONNECT OBD"
-        client.connect()
-    }
-
-    private fun scheduleObdRender() {
-        if (obdRenderPending) return
-        obdRenderPending = true
-        handler.postDelayed({
-            obdRenderPending = false
-            renderObd()
-        }, 200)
-    }
+    private fun connectObd(device: BluetoothDevice) = recorder.connectObd(device)
 
     private fun renderObd() {
         if (obdPids.isEmpty()) return
@@ -2280,15 +1819,7 @@ class MainActivity : Activity() {
         }.trimEnd()
     }
 
-    private fun disconnectObd() {
-        obdClient?.disconnect()
-        obdClient = null
-        obdName = ""
-        if (::obdButton.isInitialized) {
-            obdButton.text = "CONNECT OBD"
-            obdStatus.text = "OBD-II / NOT CONNECTED"
-        }
-    }
+    private fun disconnectObd() = recorder.disconnectObd()
 
     // Bluetooth devices and permissions
 
@@ -2341,29 +1872,6 @@ class MainActivity : Activity() {
      * permission first if needed. Denial or a disabled provider is logged and
      * the session continues without the reference.
      */
-    private fun startGnssClockFor(log: SessionLog) {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED) {
-            attachGnssClock(log)
-            return
-        }
-        log.event("clock", "no GNSS clock reference yet: requesting location permission")
-        withPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            session?.let(::attachGnssClock)
-        }
-    }
-
-    private fun attachGnssClock(log: SessionLog) {
-        gnssClock?.stop()
-        val ref = GnssClockReference(getSystemService(LocationManager::class.java)) { ns, utc, unc ->
-            log.gnssClock(ns, utc, unc)
-        }
-        if (ref.start()) {
-            gnssClock = ref
-        } else {
-            log.event("clock", "no GNSS clock reference: location provider disabled")
-        }
-    }
 
     private fun connectPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyArray()
@@ -2374,14 +1882,24 @@ class MainActivity : Activity() {
         } else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
 
     private fun withPermissions(permissions: Array<String>, action: () -> Unit) {
-        val missing = permissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        // Android 12+ requires requesting coarse and fine together for the precise-location dialog.
+        val requested = if (Manifest.permission.ACCESS_FINE_LOCATION in permissions)
+            (permissions.toList() + Manifest.permission.ACCESS_COARSE_LOCATION).distinct() else permissions.toList()
+        val missing = requested.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) return action()
         pendingPermissionAction = action
-        requestPermissions(missing.toTypedArray(), PERMISSION_REQUEST)
+        val prompt = if (Manifest.permission.ACCESS_FINE_LOCATION in missing) requested else missing
+        requestPermissions(prompt.toTypedArray(), PERMISSION_REQUEST)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        if (code == NOTIFICATION_REQUEST) {
+            val action = pendingNotificationAction
+            pendingNotificationAction = null
+            action?.invoke() // Android permits an FGS even when notifications are denied.
+            return
+        }
         if (code != PERMISSION_REQUEST) return
         if (pendingPhoneCamPermission) {
             // Camera is required; the microphone is optional (video-only fallback).
@@ -2446,35 +1964,15 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        // Best effort: keep the partial run honest in runs.csv; the run log is
-        // closed below. Foreground-only limitation: nothing continues in the
-        // background after the activity is destroyed.
-        if (autoSession != null && session != null) runCatching { commitAutoRun() }
-        runCatching { cameraArbiter?.want(false) }
-        autoEngine = null
-        autoSession = null
-        runTimingSink = null
-        cameraArbiter = null
-        pendingRunClose?.let {
-            pendingRunClose = null
-            it.close()
-        }
-        session?.let {
-            session = null
-            it.close()
-        }
-        // Best effort only: close() cancels the camera coroutine scope, so a
-        // camera that was recording may keep recording.
-        camera.close()
-        phoneCamera?.close()
-        disconnectGps()
-        disconnectObd()
-        map.destroy()
+        if (::recorder.isInitialized && recorder.listener === recordingListener) recorder.listener = null
+        if (bound) unbindService(connection)
+        if (screenBuilt) map.destroy()
         super.onDestroy()
     }
 
     companion object {
         private const val PERMISSION_REQUEST = 10
+        private const val NOTIFICATION_REQUEST = 11
         /** Staged export zips older than this are pruned before each new export. */
         private const val ZIP_STALE_MS = 3_600_000L
     }

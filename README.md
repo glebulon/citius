@@ -36,6 +36,18 @@ recording if a camera is connected. **STOP LOG** stops the camera and closes
 the files. GPS and OBD are written only while logging. Each folder is
 `Android/data/com.citius/files/sessions/<yyyyMMdd-HHmmss>/`:
 
+Manual logs and armed autocross/track-day sessions are owned by a foreground
+service. GPS, OBD, timing and Insta360 control continue when minimized or the
+screen is locked. The recording notification opens the app and has a **Stop**
+action that ends the session and waits for camera finalization. Allow
+notifications to keep this control visible. Location must be enabled and
+precise location permission granted before starting.
+
+Phone-camera video is foreground-only in this first implementation: leaving
+the activity stops and finalizes its MP4 while the other sources continue.
+Returning restores the aiming preview; phone video starts again with the next
+run/log. It does not overwrite or append to the current run's MP4.
+
 | File | Contents |
 |---|---|
 | `<session>.fit` | Garmin VIRB X compatible FIT activity file with 10 Hz `gps_metadata`, `record`, `obdii_data`, and `camera_event` messages |
@@ -181,8 +193,10 @@ has it. On a fresh machine, set `insta360MavenUser` / `insta360MavenPassword` in
 
 ## Limits
 
-- Logging runs in the foreground activity with the screen kept on. It is not a
-  background service, so closing the app ends the session.
+- Background recording still needs real-device validation with the screen
+  locked and Bluetooth equipment connected. Force-stop or process death can
+  truncate a log and leave an external camera recording; automatic recovery
+  has not been implemented. Swiping away the task keeps an active service.
 - One SDK-controlled camera at a time. No camera Wi-Fi, file download, or
   frame-accurate sync.
 - No automatic reconnect. Only Bluetooth Classic SPP is supported for GPS and
@@ -193,7 +207,8 @@ has it. On a fresh machine, set `insta360MavenUser` / `insta360MavenPassword` in
 
 ```
 app/src/main/java/com/citius/
-  MainActivity.kt        UI, permissions, wiring, session start/stop
+  MainActivity.kt        UI, permissions, bound recorder client
+  SessionService.kt      foreground recording, device connections, timing, finalization
   SessionLog.kt          per-session CSV writer on a background thread
   BluetoothGpsClient.kt  SPP NMEA reader
   NmeaParser.kt          RMC/GGA parsing, GPS rate meter

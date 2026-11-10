@@ -34,6 +34,14 @@ class SessionStoreTest {
     }
 
     @Test
+    fun sizeExcludesPhoneVideos() {
+        session("20261028-143052", mapOf("20261028-143052.csv" to "aa", "run-001.mp4" to "vvvvvv"))
+        val info = SessionStore.list(tmp.root).single()
+        assertEquals(2L, info.sizeBytes)
+        assertEquals(6L, info.videoBytes)
+    }
+
+    @Test
     fun incompleteSessionsHaveNoShareableFiles() {
         session("20261028-143052", mapOf("session.txt" to "start_utc=…"))
         val info = SessionStore.list(tmp.root).single()

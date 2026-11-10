@@ -43,7 +43,7 @@ data class Course(
     val finish: TimingLine,
     val bufferMeters: Double = 3.048,
     val staging: GeoPoint? = null,
-    val stagingRadiusMeters: Double = 10.0,
+    val stagingRadiusMeters: Double = 20.0,
     /** Optional split gates stored with the track; sectors are computed between consecutive gates. */
     val sectors: List<TimingLine> = emptyList(),
     /**
@@ -140,7 +140,9 @@ class AutocrossTiming(
     private val minReportedSpeedKmh: Double = 0.5,
     private val maxSpeedMps: Double = 100.0,
     /** Seed for [runIndex] when resuming a session with runs already on disk. */
-    initialRunIndex: Int = 0
+    initialRunIndex: Int = 0,
+    /** After the finish, recording also stops once the car has been stationary this long. */
+    private val postFinishStopSeconds: Double = 10.0
 ) {
     enum class State { ARMED, RECORDING_PRE_START, TIMING, RECORDING_POST_FINISH }
 
@@ -197,6 +199,9 @@ class AutocrossTiming(
      * finished run would instantly open the next run on the very next fix.
      */
     private var stagingLatch = false
+
+    /** Unwrapped GPS time the car first stood still after the finish; null while moving. */
+    private var stoppedSinceUtc: Double? = null
 
     /** Drops the trajectory anchor only; the next fix re-anchors and cannot trigger a gate. */
     fun breakContinuity() {
@@ -278,6 +283,18 @@ class AutocrossTiming(
         val prevX = prevX
         val prevY = prevY
         anchor(p[0], p[1])
+        if (state == State.RECORDING_POST_FINISH && !course.lapping) {
+            if (!stationary) {
+                stoppedSinceUtc = null
+            } else {
+                val since = stoppedSinceUtc ?: lastUtcSec.also { stoppedSinceUtc = it }
+                if (lastUtcSec - since >= postFinishStopSeconds) {
+                    state = State.ARMED
+                    stoppedSinceUtc = null
+                    return listOf(AutoEvent.RecordingStopped(runIndex, lastUtcSec, fix.receivedNanos))
+                }
+            }
+        }
         if (stationary) return emptyList()
 
         // All gates this segment crosses, in geometric order along the segment.
@@ -345,6 +362,7 @@ class AutocrossTiming(
                 }
                 State.TIMING -> if (gateIndex == 2) {
                     state = State.RECORDING_POST_FINISH
+                    stoppedSinceUtc = null
                     events += AutoEvent.TimingFinished(runIndex, utc, nanos, utc - timingStartUtc)
                 }
                 State.RECORDING_POST_FINISH -> if (gateIndex == 3) {

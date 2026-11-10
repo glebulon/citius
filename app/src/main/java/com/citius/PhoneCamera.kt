@@ -89,6 +89,21 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
     fun attach(view: TextureView) {
         textureView = view
         view.surfaceTextureListener = surfaceListener
+        if (view.isAvailable) {
+            view.surfaceTexture?.let { surfaceListener.onSurfaceTextureAvailable(it, view.width, view.height) }
+        }
+    }
+
+    /** V1 records phone video only while its activity is visible. */
+    fun detach() {
+        textureView?.surfaceTextureListener = null
+        textureView = null
+        rotation = { Surface.ROTATION_0 }
+        disable()
+        worker.post {
+            previewSurface?.release()
+            previewSurface = null
+        }
     }
 
     fun enable() {

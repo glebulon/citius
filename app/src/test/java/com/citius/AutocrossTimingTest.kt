@@ -198,6 +198,41 @@ class AutocrossTimingTest {
     }
 
     @Test
+    fun stationaryAfterFinishStopsRecordingAfterTenSeconds() {
+        val engine = AutocrossTiming(course)
+        engine.stage(43000.0, nanos)
+        val (_, utc0) = drive(engine, -20.0, finishX - 4.0, 43001.0)
+        var utc = utc0
+        nanos += 400_000_000; utc += 0.4
+        val finishEvents = engine.feed(fix(finishX + 1.5, utc))
+        assertTrue(finishEvents.any { it is AutoEvent.TimingFinished })
+        assertEquals(AutocrossTiming.State.RECORDING_POST_FINISH, engine.state)
+        val stopped = ArrayList<AutoEvent>()
+        repeat(12) {
+            nanos += 1_000_000_000; utc += 1.0
+            stopped += engine.feed(fixSpeed(finishX + 1.5, utc, 0.0))
+            if (it < 9) assertEquals(AutocrossTiming.State.RECORDING_POST_FINISH, engine.state)
+        }
+        assertEquals(1, stopped.filterIsInstance<AutoEvent.RecordingStopped>().size)
+        assertEquals(AutocrossTiming.State.ARMED, engine.state)
+    }
+
+    @Test
+    fun movingAfterFinishResetsStationaryTimer() {
+        val engine = AutocrossTiming(course)
+        engine.stage(43000.0, nanos)
+        val (_, utc0) = drive(engine, -20.0, finishX - 4.0, 43001.0)
+        var utc = utc0
+        nanos += 400_000_000; utc += 0.4
+        engine.feed(fix(finishX + 0.5, utc))
+        repeat(8) { nanos += 1_000_000_000; utc += 1.0; engine.feed(fixSpeed(finishX + 0.5, utc, 0.0)) }
+        nanos += 1_000_000_000; utc += 1.0
+        engine.feed(fix(finishX + 1.0, utc)) // creeps forward: not stationary
+        repeat(8) { nanos += 1_000_000_000; utc += 1.0; engine.feed(fixSpeed(finishX + 1.0, utc, 0.0)) }
+        assertEquals(AutocrossTiming.State.RECORDING_POST_FINISH, engine.state)
+    }
+
+    @Test
     fun backwardMovementDoesNotTrigger() {
         val engine = AutocrossTiming(course)
         // Two fixes on the far side of the pre-start gate moving backwards.

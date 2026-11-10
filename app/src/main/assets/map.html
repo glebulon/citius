@@ -18,6 +18,7 @@
       color: #f7f4e8; background: #163734; font-size: 23px;
       font-family: 'Oxanium', sans-serif; }
     button.follow { font-size: 17px; background: #d95c35; }
+    button.layer { font-size: 14px; }
     #editor { display: none; position: absolute; bottom: 28px; left: 8px; right: 8px;
       padding: 10px; background: #f6f4e9f5; border-radius: 6px; font: 13px 'Oxanium', sans-serif; }
     #editor input { width: 100%; }
@@ -33,6 +34,7 @@
     <button id="zoomIn" aria-label="Zoom in">+</button>
     <button id="zoomOut" aria-label="Zoom out">-</button>
     <button class="follow" id="follow" aria-label="Follow GPS">GPS</button>
+    <button class="layer" id="layer" aria-label="Switch map imagery">SAT</button>
   </div>
   <div id="editor">
     <div id="directionHelp">Rotate with two fingers or the buttons. Drive toward the arrow.</div>
@@ -40,8 +42,10 @@
     <button id="rotateRight" aria-label="Rotate map right">↷</button>
     <label id="widthLabel" for="gateWidth"></label>
     <input id="gateWidth" type="range" min="1" max="100" step="0.5" value="10" aria-label="Gate width in meters">
+    <label id="stagingLabel" for="stagingRadius" style="display:none"></label>
+    <input id="stagingRadius" type="range" min="1" max="100" step="1" value="20" style="display:none" aria-label="Staging radius in meters">
   </div>
-  <div class="credit">&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></div>
+  <div class="credit" id="credit">&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></div>
   <script>
     "use strict";
     const canvas = document.getElementById("map");
@@ -64,8 +68,21 @@
     let lastAngle = null;
     let editWidth = 10;
     let editStaging = false;
+    let stagingSlider = false;
+    let editStagingRadius = 20;
+    let editBuffer = 3.048;
     let staging = null;
     let editingTarget = 0;
+    const layers = {
+      map: { label: 'SAT', maxZoom: 19,
+        url: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+        credit: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>' },
+      sat: { label: 'MAP', maxZoom: 19,
+        url: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`,
+        credit: 'Imagery &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community' }
+    };
+    let layerName = 'map';
+    try { if (layers[localStorage.getItem('citiusLayer')]) layerName = localStorage.getItem('citiusLayer'); } catch (e) {}
 
     function project(lat, lon) {
       const scale = tileSize * Math.pow(2, zoom);
@@ -117,12 +134,12 @@
         for (let y = Math.floor((origin.y - radius) / tileSize); y <= Math.floor((origin.y + radius) / tileSize); y++) {
           if (y < 0 || y >= count) continue;
           const wrapped = ((x % count) + count) % count;
-          const key = `${zoom}/${wrapped}/${y}`;
+          const key = `${layerName}/${zoom}/${wrapped}/${y}`;
           let tile = tiles.get(key);
           if (!tile) {
             tile = new Image();
             tile.onload = scheduleDraw;
-            tile.src = `https://tile.openstreetmap.org/${key}.png`;
+            tile.src = layers[layerName].url(zoom, wrapped, y);
             tiles.set(key, tile);
             if (tiles.size > 160) tiles.delete(tiles.keys().next().value);
           }
@@ -212,6 +229,18 @@
         context.strokeStyle = '#3970d0'; context.lineWidth = 3; context.stroke();
       }
       context.restore();
+      if (placing && stagingSlider) {
+        // The map is rotated so the start heading points up: staging sits straight below the gate.
+        const sx = canvas.clientWidth / 2;
+        const sy = canvas.clientHeight / 2 + (editBuffer + editStagingRadius + 2) * pixelsPerMeter;
+        context.beginPath();
+        context.arc(sx, sy, editStagingRadius * pixelsPerMeter, 0, Math.PI * 2);
+        context.fillStyle = '#3970d033'; context.fill();
+        context.strokeStyle = '#3970d0'; context.lineWidth = 3; context.stroke();
+        context.fillStyle = '#163734'; context.font = "bold 14px Oxanium"; context.textAlign = 'center';
+        context.fillText('STAGING', sx, sy + 5);
+        context.textAlign = 'start';
+      }
       if (placing) {
         const cx = canvas.clientWidth / 2, cy = canvas.clientHeight / 2;
         context.beginPath();
@@ -249,9 +278,11 @@
     window.mapCenter = function() { return center.lat + "," + center.lon; };
     window.gateSelection = function() {
       const heading = ((-rotation * 180 / Math.PI) % 360 + 360) % 360;
-      return [center.lat, center.lon, heading, editWidth].join(',');
+      const values = [center.lat, center.lon, heading, editWidth];
+      if (stagingSlider) values.push(editStagingRadius);
+      return values.join(',');
     };
-    window.editGate = function(lat, lon, heading, width, isStaging, target = 1) {
+    window.editGate = function(lat, lon, heading, width, isStaging, target = 1, stagingRadius = null, buffer = 3.048) {
       if (Number.isFinite(lat) && Number.isFinite(lon)) center = {lat, lon};
       rotation = -heading * Math.PI / 180;
       editWidth = width; editStaging = isStaging;
@@ -263,6 +294,16 @@
       slider.max = Math.max(100, width);
       slider.value = width;
       updateWidthLabel();
+      stagingSlider = !isStaging && Number.isFinite(stagingRadius);
+      if (stagingSlider) {
+        editStagingRadius = stagingRadius; editBuffer = Number.isFinite(buffer) ? buffer : 3.048;
+        const radiusSlider = document.getElementById('stagingRadius');
+        radiusSlider.max = Math.max(100, stagingRadius);
+        radiusSlider.value = stagingRadius;
+        updateStagingLabel();
+      }
+      document.getElementById('stagingLabel').style.display = stagingSlider ? 'block' : 'none';
+      document.getElementById('stagingRadius').style.display = stagingSlider ? 'block' : 'none';
       document.getElementById('directionHelp').textContent = isStaging ?
         'Place the circle where you wait before START. Recording begins here.' :
         'Rotate with two fingers or the buttons. Drive toward the arrow.';
@@ -272,6 +313,12 @@
       document.getElementById('widthLabel').textContent =
         (editStaging ? 'Staging radius: ' : 'Gate width: ') + editWidth + ' m';
     }
+    function updateStagingLabel() {
+      document.getElementById('stagingLabel').textContent = 'Staging radius: ' + editStagingRadius + ' m';
+    }
+    document.getElementById('stagingRadius').oninput = event => {
+      editStagingRadius = Number(event.target.value); updateStagingLabel(); scheduleDraw();
+    };
     document.getElementById('gateWidth').oninput = event => {
       editWidth = Number(event.target.value); updateWidthLabel(); scheduleDraw();
     };
@@ -316,6 +363,18 @@
     document.getElementById("zoomIn").onclick = () => changeZoom(1);
     document.getElementById("zoomOut").onclick = () => changeZoom(-1);
     document.getElementById("follow").onclick = () => setFollow(true);
+    function applyLayer() {
+      const layer = layers[layerName];
+      document.getElementById("layer").textContent = layer.label;
+      document.getElementById("credit").innerHTML = layer.credit;
+      scheduleDraw();
+    }
+    document.getElementById("layer").onclick = () => {
+      layerName = layerName === 'map' ? 'sat' : 'map';
+      try { localStorage.setItem('citiusLayer', layerName); } catch (e) {}
+      applyLayer();
+    };
+    applyLayer();
     canvas.addEventListener("pointerdown", event => {
       canvas.setPointerCapture(event.pointerId);
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });

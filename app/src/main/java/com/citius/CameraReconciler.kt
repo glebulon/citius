@@ -16,7 +16,11 @@ package com.citius
  */
 class CameraReconciler(
     private val issueStart: (settled: () -> Unit) -> Unit,
-    private val issueStop: (settled: () -> Unit) -> Unit
+    private val issueStop: (settled: () -> Unit) -> Unit,
+    /** Runs a task after a delay on the app's thread; null disables automatic start retries. */
+    private val schedule: ((delayMs: Long, task: () -> Unit) -> Unit)? = null,
+    private val maxStartRetries: Int = 3,
+    private val retryDelayMs: Long = 3_000
 ) {
     /** Desired recording state; null means "no request" (leave the camera alone). */
     var desired: Boolean? = null
@@ -37,10 +41,16 @@ class CameraReconciler(
     private var cameraBusy = false
     private var cameraRecording = false
     private var attemptedDesired: Boolean? = null
+    private var startRetries = 0
+    private var generation = 0
 
     /** Request a recording state. [recording]=true starts, false stops, null releases the request. */
     fun want(recording: Boolean?) {
-        if (desired != recording) failed = false
+        if (desired != recording) {
+            failed = false
+            startRetries = 0
+            generation++
+        }
         desired = recording
         pump()
     }
@@ -56,7 +66,23 @@ class CameraReconciler(
     fun retry() {
         failed = false
         attemptedDesired = null
+        startRetries = 0
+        generation++
         pump()
+    }
+
+    private fun scheduleStartRetry() {
+        val timer = schedule ?: return
+        if (startRetries >= maxStartRetries) return
+        startRetries++
+        val gen = generation
+        timer(retryDelayMs) {
+            if (gen == generation && desired == true && failed && !inFlight) {
+                failed = false
+                attemptedDesired = null
+                pump()
+            }
+        }
     }
 
     /** True once the camera reports the desired state (or no request is pending). */
@@ -87,6 +113,7 @@ class CameraReconciler(
         val settle: () -> Unit = {
             inFlight = false
             failed = want != cameraRecording
+            if (failed && want && desired == true) scheduleStartRetry()
             pump()
         }
         try {
@@ -95,6 +122,7 @@ class CameraReconciler(
             inFlight = false
             failed = true
             waitingForCamera = false
+            if (want) scheduleStartRetry()
         }
     }
 }

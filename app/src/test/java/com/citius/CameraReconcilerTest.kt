@@ -62,6 +62,49 @@ class CameraReconcilerTest {
     }
 
     @Test
+    fun failedStartRetriesAutomaticallyUpToLimit() {
+        val timers = ArrayList<() -> Unit>()
+        val r = CameraReconciler(
+            issueStart = { settled -> issued += "start"; settles += settled },
+            issueStop = { settled -> issued += "stop"; settles += settled },
+            schedule = { _, task -> timers += task },
+            maxStartRetries = 2
+        )
+        r.want(true)
+        r.onCameraState(busy = false, recording = false)
+        settleLast()
+        assertEquals(1, timers.size)
+        timers.removeAt(0)()
+        assertEquals(listOf("start", "start"), issued)
+        settleLast()
+        timers.removeAt(0)()
+        assertEquals(listOf("start", "start", "start"), issued)
+        settleLast()
+        assertTrue(timers.isEmpty()) // limit reached
+        assertTrue(r.failed)
+    }
+
+    @Test
+    fun pendingRetryIsCancelledWhenDesireChangesOrCameraRecords() {
+        val timers = ArrayList<() -> Unit>()
+        val r = CameraReconciler(
+            issueStart = { settled -> issued += "start"; settles += settled },
+            issueStop = { settled -> issued += "stop"; settles += settled },
+            schedule = { _, task -> timers += task }
+        )
+        r.want(true)
+        settleLast()
+        r.want(null)
+        timers.removeAt(0)()
+        assertEquals(listOf("start"), issued)
+        r.want(true)
+        settleLast()
+        r.onCameraState(busy = false, recording = true) // late acknowledgement
+        timers.removeAt(0)()
+        assertEquals(listOf("start", "start"), issued) // no third start
+    }
+
+    @Test
     fun endWhileStartPendingDoesNotRearm() {
         reconciler.want(true)
         reconciler.want(null) // session ended mid-pending-start

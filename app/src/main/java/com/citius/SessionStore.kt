@@ -13,6 +13,7 @@ object SessionStore {
         val name: String,
         val fit: File?,
         val csv: File?,
+        /** Size of the exportable data files; phone videos are excluded (shared separately, see [videos]). */
         val sizeBytes: Long,
         val fileCount: Int,
         /** `runs.csv` summary of an autocross session, if present. */
@@ -34,6 +35,8 @@ object SessionStore {
         /** User-assigned session name from the metadata `name=` key, if set. */
         val title: String? = null
     ) {
+        val videoBytes get() = videos.sumOf { it.length() }
+
         val displayName get() = title?.let { "$it ($name)" } ?: name
 
         /** True once the session produced a shareable .fit or .csv file. */
@@ -69,7 +72,7 @@ object SessionStore {
             name = dir.name,
             fit = children.firstOrNull { it.name == "${dir.name}.fit" },
             csv = csv,
-            sizeBytes = children.sumOf { it.length() },
+            sizeBytes = children.filterNot { it.name.endsWith(".mp4") }.sumOf { it.length() },
             fileCount = children.size,
             runs = runs,
             runFiles = runFiles.sortedBy { it.name },

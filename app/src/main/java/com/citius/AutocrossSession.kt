@@ -197,7 +197,7 @@ class AutocrossSession private constructor(val dir: File) {
                         d("finish_heading_deg")!!, d("finish_width_m")!!),
                     d("buffer_m") ?: 3.048,
                     d("staging_lat")?.let { lat -> GeoPoint(lat, d("staging_lon")!!) },
-                    d("staging_radius_m") ?: 10.0,
+                    d("staging_radius_m") ?: 20.0,
                     generateSequence(0) { it + 1 }.map { i ->
                         val lat = d("sector_${i}_lat") ?: return@map null
                         val lon = d("sector_${i}_lon") ?: return@map null
