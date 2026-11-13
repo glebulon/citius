@@ -9,18 +9,19 @@ package com.citius
  * at a time through [issueStart]/[issueStop]; a desired-state change arriving
  * while a command is in flight or the camera is busy is queued and applied as
  * soon as the camera settles — a stop requested during a pending start is
- * never lost and never overlaps the start, and a failed attempt is not
- * retried unless the desired state changes again.
+ * never lost and never overlaps the start. With a scheduler, failed commands
+ * get bounded retries and an unexpected idle report gets a confirmation delay.
  *
  * All methods must be called from one thread (the app's main thread).
  */
 class CameraReconciler(
     private val issueStart: (settled: () -> Unit) -> Unit,
     private val issueStop: (settled: () -> Unit) -> Unit,
-    /** Runs a task after a delay on the app's thread; null disables automatic start retries. */
+    /** Runs a task after a delay on the app's thread; null disables retries and idle confirmation. */
     private val schedule: ((delayMs: Long, task: () -> Unit) -> Unit)? = null,
     private val maxStartRetries: Int = 3,
-    private val retryDelayMs: Long = 3_000
+    private val retryDelayMs: Long = 3_000,
+    private val maxStopRetries: Int = 3
 ) {
     /** Desired recording state; null means "no request" (leave the camera alone). */
     var desired: Boolean? = null
@@ -42,14 +43,22 @@ class CameraReconciler(
     private var cameraRecording = false
     private var attemptedDesired: Boolean? = null
     private var startRetries = 0
+    private var stopRetries = 0
     private var generation = 0
+    private var observedRecording = false
+    private var idleConfirmationPending = false
+    private var idleGeneration = 0
 
     /** Request a recording state. [recording]=true starts, false stops, null releases the request. */
     fun want(recording: Boolean?) {
         if (desired != recording) {
             failed = false
             startRetries = 0
+            stopRetries = 0
             generation++
+            idleConfirmationPending = false
+            observedRecording = false
+            idleGeneration++
         }
         desired = recording
         pump()
@@ -59,6 +68,11 @@ class CameraReconciler(
     fun onCameraState(busy: Boolean, recording: Boolean) {
         cameraBusy = busy
         cameraRecording = recording
+        if (recording) {
+            observedRecording = true
+            idleConfirmationPending = false
+            idleGeneration++
+        }
         pump()
     }
 
@@ -67,7 +81,10 @@ class CameraReconciler(
         failed = false
         attemptedDesired = null
         startRetries = 0
+        stopRetries = 0
         generation++
+        idleConfirmationPending = false
+        idleGeneration++
         pump()
     }
 
@@ -78,6 +95,20 @@ class CameraReconciler(
         val gen = generation
         timer(retryDelayMs) {
             if (gen == generation && desired == true && failed && !inFlight) {
+                failed = false
+                attemptedDesired = null
+                pump()
+            }
+        }
+    }
+
+    private fun scheduleStopRetry() {
+        val timer = schedule ?: return
+        if (stopRetries >= maxStopRetries) return
+        stopRetries++
+        val gen = generation
+        timer(retryDelayMs) {
+            if (gen == generation && desired == false && failed && !inFlight) {
                 failed = false
                 attemptedDesired = null
                 pump()
@@ -97,6 +128,26 @@ class CameraReconciler(
         if (want == cameraRecording) {
             waitingForCamera = false
             attemptedDesired = null
+            failed = false
+            if (want) observedRecording = true
+            return
+        }
+        // One idle reply during a healthy recording must not immediately send
+        // another start. Give subsequent polls a chance to confirm recording.
+        if (want && observedRecording && schedule != null && !failed) {
+            if (!idleConfirmationPending) {
+                idleConfirmationPending = true
+                val gen = generation
+                val idleGen = ++idleGeneration
+                schedule.invoke(retryDelayMs) {
+                    if (gen == generation && idleGen == idleGeneration && idleConfirmationPending && !cameraRecording) {
+                        idleConfirmationPending = false
+                        observedRecording = false
+                        pump()
+                    }
+                }
+            }
+            waitingForCamera = true
             return
         }
         if (cameraBusy) {
@@ -114,6 +165,7 @@ class CameraReconciler(
             inFlight = false
             failed = want != cameraRecording
             if (failed && want && desired == true) scheduleStartRetry()
+            if (failed && !want && desired == false) scheduleStopRetry()
             pump()
         }
         try {
@@ -123,6 +175,7 @@ class CameraReconciler(
             failed = true
             waitingForCamera = false
             if (want) scheduleStartRetry()
+            else scheduleStopRetry()
         }
     }
 }

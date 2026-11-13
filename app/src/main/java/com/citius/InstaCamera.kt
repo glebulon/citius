@@ -14,6 +14,9 @@ import com.arashivision.sdk.camera.api.preview.PreviewStreamFrame
 import com.arashivision.sdk.camera.api.preview.PreviewStreamParamsUpdate
 import com.arashivision.sdk.camera.core.model.option.LocalTime
 import com.arashivision.sdk.camera.api.param.gps.GpsInfo
+import com.arashivision.sdk.camera.api.param.listener.CaptureStatusListener
+import com.arashivision.sdk.camera.api.param.listener.DisconnectListener
+import com.arashivision.sdk.camera.core.model.capture.CameraCaptureStatus
 import java.util.TimeZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +27,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class CameraState(
     val connected: Boolean = false,
@@ -34,7 +39,9 @@ data class CameraState(
     val status: String = "Not connected",
     val clockStatus: String = "Phone clock not synchronized",
     /** True when commands travel over the camera's WiFi AP instead of BLE. */
-    val wifi: Boolean = false
+    val wifi: Boolean = false,
+    /** The SDK dropped the command channel (or the camera network vanished); commands go nowhere until it is reopened. */
+    val linkLost: Boolean = false
 )
 
 /**
@@ -102,9 +109,18 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val main = Handler(Looper.getMainLooper())
+    private val captureCommands = Mutex()
     private val found = linkedMapOf<String, BleDeviceCore>()
     private var camera: CameraDevice? = null
     private var bleCamera: CameraDevice? = null
+    private var captureStatusDevice: CameraDevice? = null
+    private var captureStatusListener: CaptureStatusListener? = null
+    private var disconnectListener: DisconnectListener? = null
+    private var wifiNetworkHandle: Long? = null
+    private var bleTarget: BleDeviceCore? = null
+    private var lastRelinkMs = 0L
+    private var lastRelinkError: String? = null
+    private var badHealthPolls = 0
     private var sdkReady = false
     private var closed = false
     private var lastClockProbeMs = 0L
@@ -121,36 +137,50 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         scope.launch {
             while (isActive) {
                 delay(1500)
-                val device = camera
-                if (!state.connected || state.busy || device == null) continue
-                val working = runCatching { withTimeout(5000) { device.capture.isWorking() } }.getOrNull()
-                if (working == null) {
-                    if (runCatching { !device.isConnected() }.getOrDefault(false)) {
-                        release()
-                        update { CameraState(status = "Connection lost") }
+                captureCommands.withLock {
+                    val device = camera
+                    if (!state.connected || state.busy || device == null) return@withLock
+                    // isWorking() below answers from SDK memory, so a dead command
+                    // channel is invisible to it; ask the connection itself.
+                    if (!state.linkLost) {
+                        if (linkAlive(device)) badHealthPolls = 0
+                        else if (++badHealthPolls >= 2) onLinkLost("connection reports disconnected")
                     }
-                } else if (working != state.recording) {
-                    update { copy(recording = working, status = if (working) "Recording" else "Idle") }
-                    // Over WiFi the camera's start acknowledgement lands after
-                    // the 750 ms read-back in startRecording, so recording is
-                    // detected here instead; the preview clock feed must start
-                    // on this late transition too.
-                    if (working == true) startPreviewForSync(device)
-                }
-                // Feed the GPS track channel while recording (~1.5 s cadence).
-                if (working == true && gpsProvider != null &&
-                    System.currentTimeMillis() - lastGpsPushMs >= 1400) {
-                    lastGpsPushMs = System.currentTimeMillis()
-                    gpsProvider?.invoke()?.let { info ->
-                        runCatching { device.capture.setGpsInfo(info) }
+                    if (state.linkLost) {
+                        if (System.currentTimeMillis() - lastRelinkMs >= 4_000) reopenLink("automatic")
+                        return@withLock
                     }
-                }
-                // While recording, probe the camera media clock every ~10 s so
-                // the overlay can map video frames onto the phone clock.
-                if (working == true && mediaClockSupported &&
-                    System.currentTimeMillis() - lastClockProbeMs >= 10_000) {
-                    lastClockProbeMs = System.currentTimeMillis()
-                    probeMediaTime(device, "recording")
+                    val working = runCatching {
+                        timed("poll_isWorking") { withTimeout(5000) { device.capture.isWorking() } }
+                    }.getOrNull()
+                    if (working == null) {
+                        if (runCatching { !device.isConnected() }.getOrDefault(false)) {
+                            release()
+                            update { CameraState(status = "Connection lost") }
+                        }
+                    } else if (working != state.recording) {
+                        update { copy(recording = working, status = if (working) "Recording" else "Idle") }
+                        // Over WiFi the camera's start acknowledgement lands after
+                        // the 750 ms read-back in startRecording, so recording is
+                        // detected here instead; the preview clock feed must start
+                        // on this late transition too.
+                        if (working == true) startPreviewForSync(device) else stopPreviewForSync()
+                    }
+                    // Feed the GPS track channel while recording (~1.5 s cadence).
+                    if (working == true && gpsProvider != null &&
+                        System.currentTimeMillis() - lastGpsPushMs >= 1400) {
+                        lastGpsPushMs = System.currentTimeMillis()
+                        gpsProvider?.invoke()?.let { info ->
+                            runCatching { timed("setGpsInfo") { device.capture.setGpsInfo(info) } }
+                        }
+                    }
+                    // While recording, probe the camera media clock every ~10 s so
+                    // the overlay can map video frames onto the phone clock.
+                    if (working == true && mediaClockSupported &&
+                        System.currentTimeMillis() - lastClockProbeMs >= 10_000) {
+                        lastClockProbeMs = System.currentTimeMillis()
+                        probeMediaTime(device, "recording")
+                    }
                 }
             }
         }
@@ -274,13 +304,20 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      */
     fun connectOverWiFi(networkHandle: Long) {
         val ble = connectedCamera()
+        if (state.wifi) {
+            wifiNetworkHandle = networkHandle
+            task("Reconnecting camera over WiFi") { reopenLink("camera WiFi rejoined", throwOnFailure = true) }
+            return
+        }
         task("Connecting command transport over WiFi") {
+            wifiNetworkHandle = networkHandle
             val wifiDevice = CameraDevice.get(ConnectType.WIFI)
             wifiDevice.connect(networkHandle, false).getOrThrow()
             check(wifiDevice.isConnected()) { "Camera did not confirm the WiFi connection" }
             val working = runCatching { wifiDevice.capture.isWorking() }.getOrDefault(false)
             bleCamera = ble
             camera = wifiDevice
+            attachCaptureDiagnostics(wifiDevice)
             update { copy(wifi = true, recording = working, status = "Connected (WiFi)") }
             runCatching { withTimeout(5_000) { ble.disconnect().getOrThrow() } }
         }
@@ -316,6 +353,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     fun connect(address: String) {
         check(!state.connected && !state.busy) { "Camera already connected" }
         val target = found[address] ?: error("Select a camera from the scan")
+        bleTarget = target
         val device = sdkCamera()
         if (state.scanning) {
             device.stopScan()
@@ -324,6 +362,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         task("Connecting to ${target.name ?: address} (BLE)") {
             device.connect(target, true).getOrThrow()
             check(device.isConnected()) { "Camera did not confirm the connection" }
+            attachCaptureDiagnostics(device)
             val name = device.system.getCameraType().getOrNull()?.toString() ?: target.name ?: "Insta360"
             val capture = device.capture
             val working = capture.isWorking()
@@ -364,18 +403,20 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      * reconciliation so a queued stop is never issued concurrently.
      */
     fun startRecording(onStarted: () -> Unit = {}, afterAttempt: () -> Unit = {}) {
-        val device = connectedCamera()
+        connectedCamera()
         if (state.recording) {
             onStarted()
             afterAttempt()
             return
         }
         task("Starting video recording", afterAttempt) {
+            val device = liveDevice()
             // The SDK's BLE-only connect flag does not synchronize the clock.
             // Refresh while idle, with the run's timing sink installed, before
             // sending the start command. Never rewrite time during a recording.
-            check(syncPhoneClock(device, "before_recording")) {
-                "Camera phone-time synchronization failed; video start was not sent"
+            // A failed sync only costs frame alignment; it must not cost the video.
+            if (!syncPhoneClock(device, "before_recording")) {
+                event("Camera time sync failed; starting video anyway (clock sync unverified)")
             }
             val capture = device.capture
             if (capture.functionMode.getValue().getOrNull() != FunctionMode.VIDEO_NORMAL) {
@@ -406,12 +447,30 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
 
     /** [after] runs once the stop attempt finishes, whether or not it succeeded. */
     fun stopRecording(after: () -> Unit = {}) {
-        val device = connectedCamera()
+        connectedCamera()
         task("Stopping video recording", after) {
-            stopPreviewForSync()
+            val device = liveDevice()
+            // SDK 2.1.5 decoded raw GPS doubles as protobuf ExtraMetadata before
+            // sending Stop, so a GPS argument threw locally and Stop never reached
+            // the camera (run-001). 2.2.6 builds a proper ExtraMetadata; if the
+            // GPS variant still fails, retry without GPS so Stop always gets sent.
+            // Verify the recording state afterwards before deciding on another Stop.
             val gps = gpsProvider?.invoke()
-            timed("stopCapture") { device.capture.stopCapture(gps) }
+            try {
+                try {
+                    timed("stopCapture") { device.capture.stopCapture(gps) }
+                } catch (error: Exception) {
+                    if (error is CancellationException || gps == null) throw error
+                    event("stopCapture with GPS failed: ${describe(error)}; retrying without GPS")
+                    timed("stopCapture") { device.capture.stopCapture(null) }
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                event("stopCapture call failed: ${describe(error)}; checking recording state")
+            }
+            delay(1500)
             val working = timed("stop_isWorking") { device.capture.isWorking() }
+            if (!working) stopPreviewForSync()
             update {
                 copy(recording = working, status = if (working) "Stop sent; camera still recording" else "Idle")
             }
@@ -497,16 +556,132 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private fun connectedCamera(): CameraDevice =
         camera?.takeIf { state.connected } ?: error("Connect the camera first")
 
+    private fun linkAlive(device: CameraDevice) = runCatching { device.isConnected() }.getOrDefault(false)
+
+    /** Idempotent. Runs on the main thread; the poll loop (not this call) reopens the link. */
+    private fun onLinkLost(reason: String) {
+        if (state.linkLost) return
+        event("camera link lost: $reason")
+        update { copy(linkLost = true, status = "Camera link lost - reconnecting") }
+    }
+
+    /** The camera's WiFi network disappeared under the SDK connection. */
+    fun onWifiNetworkLost() {
+        if (state.connected && state.wifi) onLinkLost("camera WiFi network lost")
+    }
+
+    /**
+     * Reopen the command channel the camera dropped (it force-disconnects the
+     * SDK link shortly after a recording ends, while the WiFi stays up). Releases
+     * the old device first, as the SDK demo does, because the camera otherwise
+     * still holds the session. Caller holds [captureCommands].
+     */
+    private suspend fun reopenLink(reason: String, throwOnFailure: Boolean = false) {
+        lastRelinkMs = System.currentTimeMillis()
+        val wifi = wifiNetworkHandle
+        val target = bleTarget
+        try {
+            check(wifi != null || target != null) { "No camera link to reopen" }
+            event("camera reconnect: $reason")
+            detachCaptureDiagnostics()
+            stopPreviewForSync()
+            runCatching { camera?.release() }
+            val device = CameraDevice.get(if (wifi != null) ConnectType.WIFI else ConnectType.BLE)
+            camera = device
+            withTimeout(10_000) {
+                (if (wifi != null) device.connect(wifi, false) else device.connect(target!!, true)).getOrThrow()
+            }
+            check(device.isConnected()) { "Camera did not confirm the reconnection" }
+            attachCaptureDiagnostics(device)
+            val working = runCatching { device.capture.isWorking() }.getOrDefault(false)
+            lastRelinkError = null
+            badHealthPolls = 0
+            event("camera reconnected")
+            update { copy(linkLost = false, recording = working, status = if (working) "Recording" else "Reconnected") }
+            if (working) startPreviewForSync(device)
+        } catch (error: Exception) {
+            if (error is CancellationException && !kotlin.coroutines.coroutineContext.isActive) throw error
+            val text = describe(error)
+            if (text != lastRelinkError) {
+                lastRelinkError = text
+                event("camera reconnect failed: $text")
+            }
+            update { copy(linkLost = true, status = "Camera link lost; reconnect failed: $text") }
+            if (throwOnFailure) throw error
+        }
+    }
+
+    /** The current device with a working command channel, reopening it first if needed. */
+    private suspend fun liveDevice(): CameraDevice {
+        val current = camera ?: error("Connect the camera first")
+        if (!state.linkLost && linkAlive(current)) return current
+        reopenLink(if (state.linkLost) "link was lost" else "connection reports disconnected", throwOnFailure = true)
+        return camera?.takeIf { !state.linkLost } ?: error("Camera link could not be reopened")
+    }
+
     private fun release() {
+        detachCaptureDiagnostics()
         stopPreviewForSync()
         runCatching { camera?.stopScan() }
         runCatching { camera?.release() }
         runCatching { bleCamera?.release() }
         camera = null
         bleCamera = null
+        wifiNetworkHandle = null
+        bleTarget = null
+        lastRelinkError = null
+        badHealthPolls = 0
         diagnostic = null
         diagnosticAnchor = null
         mediaTimeErrorReported = false
+    }
+
+    /** Observe the documented SDK callbacks without turning a callback into another command. */
+    private fun attachCaptureDiagnostics(device: CameraDevice) {
+        detachCaptureDiagnostics()
+        fun note(name: String, mode: FunctionMode, detail: String = "") {
+            main.post {
+                if (!closed && camera === device) event("SDK $name mode=$mode $detail".trim())
+            }
+        }
+        val listener = object : CaptureStatusListener {
+            override fun onCaptureStarting(functionMode: FunctionMode) = note("capture starting", functionMode)
+            override fun onCaptureWorking(functionMode: FunctionMode) = note("capture working", functionMode)
+            override fun onCaptureStopping(functionMode: FunctionMode) = note("capture stopping", functionMode)
+            override fun onCaptureFinish(functionMode: FunctionMode, filePaths: List<String>) =
+                note("capture finished", functionMode, "files=${filePaths.joinToString()}")
+            override fun onCaptureError(functionMode: FunctionMode, throwable: Throwable) =
+                note("capture error", functionMode, throwable.stackTraceToString())
+            override fun onCaptureTimeChanged(functionMode: FunctionMode, captureTime: Long) = Unit
+            override fun onCaptureCountChanged(functionMode: FunctionMode, captureCount: Int) = Unit
+            override fun onCaptureSubStatusChanged(functionMode: FunctionMode, subStatus: CameraCaptureStatus.SubStatus) =
+                note("capture sub-status", functionMode, subStatus.toString())
+        }
+        device.capture.registerCaptureStatusListener(listener)
+        captureStatusDevice = device
+        captureStatusListener = listener
+        // The camera force-disconnects the SDK link without any capture callback.
+        val onDrop = object : DisconnectListener {
+            override fun onDisconnect(throwable: Throwable?) {
+                main.post {
+                    if (!closed && camera === device) onLinkLost("SDK disconnect: ${throwable?.message ?: "no reason given"}")
+                }
+            }
+        }
+        device.registerDisconnectListener(onDrop)
+        disconnectListener = onDrop
+    }
+
+    private fun detachCaptureDiagnostics() {
+        disconnectListener?.let { listener ->
+            runCatching { captureStatusDevice?.unregisterDisconnectListener(listener) }
+        }
+        disconnectListener = null
+        captureStatusListener?.let { listener ->
+            runCatching { captureStatusDevice?.capture?.unregisterCaptureStatusListener(listener) }
+        }
+        captureStatusListener = null
+        captureStatusDevice = null
     }
 
     private fun update(change: CameraState.() -> CameraState) {
@@ -514,11 +689,11 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             if (!closed) {
                 state = state.change()
                 onChanged(state)
-                val signature = "${state.connected}|${state.recording}|${state.wifi}|" +
+                val signature = "${state.connected}|${state.recording}|${state.wifi}|${state.linkLost}|" +
                     "${state.name}|${state.status}|${state.clockStatus}"
                 if (signature != lastEventSignature) {
                     lastEventSignature = signature
-                    event("connected=${state.connected} rec=${state.recording} " +
+                    event("connected=${state.connected} link=${if (state.linkLost) "LOST" else "ok"} rec=${state.recording} " +
                         "wifi=${state.wifi} name=${state.name.ifEmpty { "-" }} " +
                         "status=\"${state.status}\" clock=\"${state.clockStatus}\"")
                 }
@@ -532,7 +707,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         update { copy(busy = true, status = message) }
         scope.launch {
             try {
-                withTimeout(20_000) { block() }
+                withTimeout(20_000) { captureCommands.withLock { block() } }
             } catch (error: Exception) {
                 update { copy(status = "Error: ${describe(error)}") }
             } finally {
@@ -545,7 +720,10 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private suspend fun <T> timed(action: String, call: suspend () -> T): T {
         val before = PhoneStamp.now()
         try {
-            return call().also { timing?.record(action, before, PhoneStamp.now(), null, "") }
+            return call().also {
+                val detail = if (it is Boolean) "recording=$it" else ""
+                timing?.record(action, before, PhoneStamp.now(), null, detail)
+            }
         } catch (error: Exception) {
             timing?.record(action, before, PhoneStamp.now(), error, "")
             throw error

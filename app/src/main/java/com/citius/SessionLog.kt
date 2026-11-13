@@ -220,7 +220,7 @@ class SessionLog private constructor(
         val outcome = if (failure == null) "ok" else "error"
         val clockBrackets = if (action == "setLocalTime")
             "before_elapsed_ns=${before.elapsedNs}; after_elapsed_ns=${after.elapsedNs}; before_phone_utc_ms=${before.epochMs}; after_phone_utc_ms=${after.epochMs}" else ""
-        val detail = listOfNotNull(clockDetail.takeIf { it.isNotEmpty() }, clockBrackets.takeIf { it.isNotEmpty() }, failure?.let { it.message ?: it.javaClass.simpleName }).joinToString("; ")
+        val detail = listOfNotNull(clockDetail.takeIf { it.isNotEmpty() }, clockBrackets.takeIf { it.isNotEmpty() }, failure?.stackTraceToString()).joinToString("; ")
         append(Table.CAMERA, Csv.row(listOf(
             action, before.elapsedNs, before.epochMs, after.elapsedNs, after.epochMs,
             String.format(Locale.US, "%.3f", (after.elapsedNs - before.elapsedNs) / 1e6),

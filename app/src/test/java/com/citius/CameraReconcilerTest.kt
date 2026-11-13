@@ -115,6 +115,82 @@ class CameraReconcilerTest {
     }
 
     @Test
+    fun transientIdleDoesNotRestartHealthyRecording() {
+        val timers = ArrayList<() -> Unit>()
+        val r = scheduled(timers)
+        r.want(true)
+        settleLast() // early read-back still says idle
+        r.onCameraState(false, true) // late recording acknowledgement
+        r.onCameraState(false, false) // one bad idle report during capture
+        r.onCameraState(false, true)
+        timers.toList().forEach { it() }
+        assertEquals(listOf("start"), issued)
+        assertTrue(r.satisfied)
+    }
+
+    @Test
+    fun sustainedIdleRestartsAfterConfirmationDelay() {
+        val timers = ArrayList<() -> Unit>()
+        val r = scheduled(timers)
+        r.want(true)
+        r.onCameraState(false, true)
+        settleLast()
+        r.onCameraState(false, false)
+        assertEquals(listOf("start"), issued)
+        timers.removeAt(0)()
+        assertEquals(listOf("start", "start"), issued)
+    }
+
+    @Test
+    fun endSessionCancelsDelayedRestart() {
+        val timers = ArrayList<() -> Unit>()
+        val r = scheduled(timers)
+        r.want(true)
+        r.onCameraState(false, true)
+        settleLast()
+        r.onCameraState(false, false)
+        r.want(false)
+        timers.toList().forEach { it() }
+        assertEquals(listOf("start"), issued)
+    }
+
+    @Test
+    fun failedStopRetriesUpToLimitWithoutRestarting() {
+        val timers = ArrayList<() -> Unit>()
+        val r = scheduled(timers)
+        r.onCameraState(false, true)
+        r.want(false)
+        repeat(3) {
+            settleLast()
+            assertEquals(1, timers.size)
+            timers.removeAt(0)()
+        }
+        settleLast()
+        assertEquals(List(4) { "stop" }, issued)
+        assertTrue(timers.isEmpty())
+        assertTrue(r.failed)
+    }
+
+    @Test
+    fun lateStopAcknowledgementCancelsRetry() {
+        val timers = ArrayList<() -> Unit>()
+        val r = scheduled(timers)
+        r.onCameraState(false, true)
+        r.want(false)
+        settleLast()
+        r.onCameraState(false, false)
+        timers.removeAt(0)()
+        assertEquals(listOf("stop"), issued)
+        assertTrue(r.satisfied)
+    }
+
+    private fun scheduled(timers: MutableList<() -> Unit>) = CameraReconciler(
+        issueStart = { settled -> issued += "start"; settles += settled },
+        issueStop = { settled -> issued += "stop"; settles += settled },
+        schedule = { _, task -> timers += task }
+    )
+
+    @Test
     fun satisfiedOnlyWhenCameraMatches() {
         reconciler.want(true)
         assertFalse(reconciler.satisfied)

@@ -285,6 +285,7 @@ class SessionService : Service() {
         val log = session ?: return
         session = null
         pendingRunClose = log
+        cameraArbiter?.want(false) // also cancel a delayed restart after an idle report
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
             arbiter().want(false) // queued behind any in-flight command
         }
@@ -673,6 +674,7 @@ class SessionService : Service() {
     private fun scheduleLogClose(log: SessionLog) {
         pendingRunClose = log
         if (session === log) session = null
+        cameraArbiter?.want(false)
         if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
             arbiter().want(false)
         }
@@ -829,7 +831,10 @@ class SessionService : Service() {
             }
             override fun onLost(network: Network) {
                 onMain {
-                    if (wifiCallback === this) cm.bindProcessToNetwork(null)
+                    if (wifiCallback === this) {
+                        cm.bindProcessToNetwork(null)
+                        camera.onWifiNetworkLost()
+                    }
                 }
             }
         }

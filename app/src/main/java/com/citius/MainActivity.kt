@@ -1250,6 +1250,8 @@ class MainActivity : Activity() {
         } ?: "not set"), 12, cream, true), rowHeight(26))
         val posRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         box.addView(posRow, rowHeight(36))
+        box.addView(label("At the physical gate, use GPS POSITION. If the GPS trail is offset from the map, place the gate across the trail and check its width.",
+            11, muted))
         val useGps = actionButton("USE GPS POSITION")
         useGps.setOnClickListener {
             val fix = freshFix()
@@ -1639,6 +1641,7 @@ class MainActivity : Activity() {
         }
         val warnings = buildList {
             if (!camera.state.connected) add("no camera")
+            else if (camera.state.linkLost) add("CAMERA LINK LOST")
             if ((state == AutocrossTiming.State.RECORDING_PRE_START ||
                  (lapping && state == AutocrossTiming.State.TIMING)) && camera.state.connected) {
                 add(if (camera.state.recording) "CAMERA RECORDING" else "CAMERA STARTING")
@@ -1796,10 +1799,11 @@ class MainActivity : Activity() {
             state.scanning -> "SCANNING..."
             else -> "CONNECT CAMERA"
         }
-        val prefix = if (state.connected) "${state.name} | ${if (state.recording) "REC" else "IDLE"} | " else ""
+        val mode = if (state.linkLost) "LINK LOST" else if (state.recording) "REC" else "IDLE"
+        val prefix = if (state.connected) "${state.name} | $mode | " else ""
         cameraStatus.text = "CAMERA / $prefix${state.status}" +
             if (state.connected) " | ${state.clockStatus}" else ""
-        cameraStatus.setTextColor(if (state.recording) accent else muted)
+        cameraStatus.setTextColor(if (state.recording || state.linkLost) accent else muted)
         updateCameraDiagnostics()
         renderEquipment()
     }

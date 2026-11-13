@@ -10,6 +10,19 @@ import org.junit.rules.TemporaryFolder
 class SessionLogTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun cameraFailuresPreserveExceptionTypeCauseAndStack() {
+        val log = SessionLog.start(tmp.root, emptyMap(), PhoneStamp(1000, 1000000000))
+        val failure = IllegalStateException("stop failed", java.net.ProtocolException("Unexpected end group"))
+        log.camera("stopCapture", PhoneStamp(1000, 1000000000), PhoneStamp(1010, 1010000000), failure)
+        log.close()
+        val rows = mutableListOf<List<String>>()
+        Csv.forEachRecord(File(log.dir, "camera.csv").reader()) { rows += it }
+        val detail = rows[1].last()
+        assertTrue(detail.contains("java.lang.IllegalStateException: stop failed"))
+        assertTrue(detail.contains("Caused by: java.net.ProtocolException: Unexpected end group"))
+        assertTrue(detail.contains("SessionLogTest.cameraFailuresPreserveExceptionTypeCauseAndStack"))
+    }
+
     @Test fun clockDiagnosticMetadataIsIncludedInTheSharedSessionCsv() {
         val first = CameraClockDiagnostic.measure(PhoneStamp(1000, 1000000000), PhoneStamp(1020, 1020000000), 1015, null)
         val value = CameraClockDiagnostic.measure(PhoneStamp(1200, 1200000000), PhoneStamp(1220, 1220000000), 1215, first)

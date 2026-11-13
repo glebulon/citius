@@ -10,8 +10,8 @@ android {
         applicationId = "com.citius"
         minSdk = 28
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.13"
+        versionCode = 15
+        versionName = "0.15"
     }
 
     compileOptions {
@@ -21,7 +21,7 @@ android {
 }
 
 dependencies {
-    implementation("com.arashivision.sdk:sdk-camera:2.1.5")
+    implementation("com.arashivision.sdk:sdk-camera:2.2.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     testImplementation("junit:junit:4.13.2")
 }
