@@ -1255,7 +1255,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 showAutoSetup(setupLapping, setupSaveOnly)
             }
         }
-        val useMap = actionButton("SET ON MAP").apply { background = rounded(panel) }
+        val useMap = actionButton("SET ON MAP")
         useMap.setOnClickListener {
             captureDraftsFrom()
             startMapPick(target)
@@ -1950,12 +1950,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
             CockpitStyle.typography(this, heading, text.any { it.isDigit() })
         }
 
-    private fun actionButton(text: String) = Button(this).apply {
+    private fun actionButton(text: String) = PressFeedbackButton(this).apply {
         this.text = text
         textSize = 11f
         setTextColor(cream)
         CockpitStyle.typography(this, true)
-        background = rounded(panel)
         isAllCaps = false
         setPadding(dp(4), 0, dp(4), 0)
     }

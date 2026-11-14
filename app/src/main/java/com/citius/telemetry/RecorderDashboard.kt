@@ -47,8 +47,8 @@ fun RecorderDashboard(dark:Boolean, read:()->RecorderReadout, onTheme:()->Unit,
                     Text("CITIUS",fontSize=21.sp,fontFamily=BrandFontFamily,fontWeight=FontWeight.ExtraBold)
                     CockpitLabel(if(state.active)"● SESSION ACTIVE" else "PIT WALL • RECORDER")
                 }
-                TextButton(onClick=onTheme) { Text(if(dark)"DAYLIGHT" else "CARBON",fontSize=10.sp) }
-                TextButton(onClick=onSetup) { Text("SETUP",fontSize=11.sp) }
+                CockpitTextButton(onClick=onTheme) { Text(if(dark)"DAYLIGHT" else "CARBON",fontSize=10.sp) }
+                CockpitTextButton(onClick=onSetup) { Text("SETUP",fontSize=11.sp) }
             }
             CockpitPanel {
                 Row(verticalAlignment=Alignment.Top) {
@@ -64,11 +64,11 @@ fun RecorderDashboard(dark:Boolean, read:()->RecorderReadout, onTheme:()->Unit,
                     }
                 }
                 Text(state.detail,fontSize=12.sp,color=colors.onSurfaceVariant)
-                if(state.stage!=null)OutlinedButton(onClick=onStage,enabled=state.canStage,modifier=Modifier.fillMaxWidth()) { Text(state.stage!!) }
-                Button(onClick=onSession,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(12.dp)) {
+                if(state.stage!=null)CockpitOutlinedButton(onClick=onStage,enabled=state.canStage,modifier=Modifier.fillMaxWidth()) { Text(state.stage!!) }
+                CockpitButton(onClick=onSession,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(12.dp)) {
                     Text(if(state.active)"■  END SESSION" else "▶  START SESSION",fontWeight=FontWeight.Bold)
                 }
-                if(state.active)TextButton(onClick=onResults) { Text("SESSION RESULTS") }
+                if(state.active)CockpitTextButton(onClick=onResults) { Text("SESSION RESULTS") }
             }
             Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                 listOf("SPEED MPH" to state.speed,"GPS Hz" to state.gpsRate,"SATELLITES" to state.satellites).forEach { (label,value) ->
@@ -81,16 +81,18 @@ fun RecorderDashboard(dark:Boolean, read:()->RecorderReadout, onTheme:()->Unit,
             }
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                 listOf("TRACKS" to onTracks,state.sessions to onSessions,"ANALYZE" to onAnalyze).forEach { (label,action) ->
-                    OutlinedButton(onClick=action,modifier=Modifier.weight(1f),contentPadding=PaddingValues(5.dp),shape=RoundedCornerShape(10.dp)) {
+                    CockpitOutlinedButton(onClick=action,modifier=Modifier.weight(1f),contentPadding=PaddingValues(5.dp),shape=RoundedCornerShape(10.dp)) {
                         Text(label,fontSize=10.sp)
                     }
                 }
             }
             CockpitPanel {
                 CockpitLabel("EQUIPMENT • TAP TO CONFIGURE")
-                Column(Modifier.fillMaxWidth().clickable(onClick=onSetup),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                    Text("${state.gps}    ${state.obd}",fontSize=11.sp,color=colors.primary)
-                    Text(state.camera,fontSize=11.sp,color=colors.primary)
+                CockpitActionSurface(onClick=onSetup,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(10.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(6.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                        Text("${state.gps}    ${state.obd}",fontSize=11.sp,color=colors.primary)
+                        Text(state.camera,fontSize=11.sp,color=colors.primary)
+                    }
                 }
                 Text(state.log,fontSize=11.sp,color=colors.onSurfaceVariant,style=NumericStyle)
             }

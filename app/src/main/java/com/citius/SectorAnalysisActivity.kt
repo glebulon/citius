@@ -699,11 +699,10 @@ class SectorAnalysisActivity : ComponentActivity() {
             CockpitStyle.typography(this,heading,text.any { it.isDigit() })
         }
 
-    private fun actionButton(text: String) = Button(this).apply {
+    private fun actionButton(text: String) = PressFeedbackButton(this).apply {
         this.text = text
         textSize = 11f
         setTextColor(cream)
-        background = rounded(panel)
         isAllCaps = false
         setPadding(dp(4), 0, dp(4), 0)
     }

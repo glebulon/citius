@@ -76,18 +76,18 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
         Scaffold(containerColor=scheme.background,topBar={
             Column(Modifier.statusBarsPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
-                    TextButton(onClick=onBack,modifier=Modifier.size(48.dp)) { Text("‹",fontSize=30.sp,modifier=Modifier.semantics {contentDescription="Back to recorder"}) }
+                    CockpitTextButton(onClick=onBack,modifier=Modifier.size(48.dp)) { Text("‹",fontSize=30.sp,modifier=Modifier.semantics {contentDescription="Back to recorder"}) }
                     Column(Modifier.weight(1f)) {
                         Text("CITIUS",fontSize=19.sp,fontFamily=BrandFontFamily,fontWeight=FontWeight.ExtraBold)
                         CockpitLabel("TELEMETRY ANALYSIS")
                     }
-                    Surface(color=scheme.surfaceVariant,shape=RoundedCornerShape(12.dp),border=BorderStroke(1.dp,scheme.outline),onClick=onReference) {
+                    CockpitActionSurface(color=scheme.surfaceVariant,shape=RoundedCornerShape(12.dp),border=BorderStroke(1.dp,scheme.outline),onClick=onReference) {
                         Column(Modifier.padding(8.dp),horizontalAlignment=Alignment.End) {
                             CockpitLabel("VS REF ${reference?.label?.take(18) ?: "SELECT LAP"}")
                             CockpitNumber(clock(timeline?.referenceDuration),12)
                         }
                     }
-                    TextButton(onClick=onTheme) { Text(if(dark)"DAY" else "NIGHT",fontSize=10.sp) }
+                    CockpitTextButton(onClick=onTheme) { Text(if(dark)"DAY" else "NIGHT",fontSize=10.sp) }
                 }
                 HorizontalDivider(color=scheme.outline)
             }
@@ -96,7 +96,7 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
                 Column {
                     HorizontalDivider(color=scheme.outline)
                     Row(Modifier.navigationBarsPadding().padding(horizontal=16.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
-                        OutlinedButton(onClick={if(progress>=1)progress=0f;playing=!playing},modifier=Modifier.size(48.dp),
+                        CockpitOutlinedButton(onClick={if(progress>=1)progress=0f;playing=!playing},modifier=Modifier.size(48.dp),
                             shape=RoundedCornerShape(12.dp),contentPadding=PaddingValues(0.dp)) {
                             Text(if(playing)"Ⅱ" else "▶",modifier=Modifier.semantics {contentDescription=if(playing)"Pause replay" else "Play recorded lap"})
                         }
@@ -117,9 +117,9 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
                 LazyColumn(Modifier.widthIn(max=700.dp).fillMaxSize(),contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
                     item {
                         Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(onClick=onSessions,enabled=!busy,modifier=Modifier.weight(1f),contentPadding=PaddingValues(6.dp)) { Text("SESSIONS",fontSize=10.sp) }
-                            OutlinedButton(onClick=onImport,enabled=!busy,modifier=Modifier.weight(1f),contentPadding=PaddingValues(6.dp)) { Text("IMPORT CSV",fontSize=10.sp) }
-                            OutlinedButton(onClick=onRefresh,enabled=!busy,modifier=Modifier.weight(1f),contentPadding=PaddingValues(6.dp)) { Text("REFRESH",fontSize=10.sp) }
+                            CockpitOutlinedButton(onClick=onSessions,enabled=!busy,modifier=Modifier.weight(1f),contentPadding=PaddingValues(6.dp)) { Text("SESSIONS",fontSize=10.sp) }
+                            CockpitOutlinedButton(onClick=onImport,enabled=!busy,modifier=Modifier.weight(1f),contentPadding=PaddingValues(6.dp)) { Text("IMPORT CSV",fontSize=10.sp) }
+                            CockpitOutlinedButton(onClick=onRefresh,enabled=!busy,modifier=Modifier.weight(1f),contentPadding=PaddingValues(6.dp)) { Text("REFRESH",fontSize=10.sp) }
                         }
                     }
                     if(status.isNotBlank())item { Text(status,fontSize=12.sp,color=scheme.onSurfaceVariant) }
@@ -134,7 +134,7 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
                     } else {
                         item {
                             Box {
-                                OutlinedButton(onClick={showLaps=true},modifier=Modifier.fillMaxWidth()) { Text(active?.label ?: "SELECT LAP",fontSize=12.sp) }
+                                CockpitOutlinedButton(onClick={showLaps=true},modifier=Modifier.fillMaxWidth()) { Text(active?.label ?: "SELECT LAP",fontSize=12.sp) }
                                 DropdownMenu(expanded=showLaps,onDismissRequest={showLaps=false}) {
                                     laps.forEach { lap -> DropdownMenuItem(text={Text(lap.label)},onClick={chosenId=lap.id;seek(0f);showLaps=false}) }
                                 }
@@ -151,10 +151,10 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
                             RecordedSectorCard(timeline,sector,report,seek) { onSector(sector) }
                         }
                         item {
-                            OutlinedButton(onClick={details=!details},modifier=Modifier.fillMaxWidth()) { Text(if(details)"HIDE COMPARISON TABLE" else "FULL COMPARISON TABLE") }
+                            CockpitOutlinedButton(onClick={details=!details},modifier=Modifier.fillMaxWidth()) { Text(if(details)"HIDE COMPARISON TABLE" else "FULL COMPARISON TABLE") }
                         }
                         if(details) {
-                            item { OutlinedButton(onClick=onMode) { Text("TABLE: $mode") } }
+                            item { CockpitOutlinedButton(onClick=onMode) { Text("TABLE: $mode") } }
                             item { AndroidView(factory={ context ->
                                 (table.parent as? ViewGroup)?.removeView(table)
                                 ScrollView(context).apply { addView(HorizontalScrollView(context).apply { addView(table) }) }
@@ -162,10 +162,10 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
                         }
                     }
                     item {
-                        TextButton(onClick={showNotes=!showNotes}) { Text(if(showNotes)"HIDE SOURCE NOTES" else "SOURCE NOTES & WARNINGS",fontSize=11.sp) }
+                        CockpitTextButton(onClick={showNotes=!showNotes}) { Text(if(showNotes)"HIDE SOURCE NOTES" else "SOURCE NOTES & WARNINGS",fontSize=11.sp) }
                         if(showNotes)Text(listOf(notes,warnings).filter {it.isNotBlank()}.joinToString("\n\n"),fontSize=11.sp,color=scheme.onSurfaceVariant)
                     }
-                    item { TextButton(onClick=onClear,enabled=!busy) { Text("CLEAR IMPORTED SELECTION",fontSize=11.sp) } }
+                    item { CockpitTextButton(onClick=onClear,enabled=!busy) { Text("CLEAR IMPORTED SELECTION",fontSize=11.sp) } }
                 }
             }
         }
@@ -203,7 +203,7 @@ private fun RecordedSplit(data:RecordedTimeline,progress:Float,report:SectorRepo
                     val diff=metrics?.timeSeconds?.let {t->ref?.timeSeconds?.let {t-it}}
                     val best=report.bests.any {it.sectorIndex==s.index && it.lapId==data.lap.id}
                     val color=if(best)c.sessionBest else if(diff!=null && diff>0)c.slower else c.faster
-                    Surface(onClick={seek(data.progressAtDistance(s.apexDistanceM))},modifier=Modifier.width(104.dp),
+                    CockpitActionSurface(onClick={seek(data.progressAtDistance(s.apexDistanceM))},modifier=Modifier.width(104.dp),
                         color=color.copy(alpha=.12f),shape=RoundedCornerShape(12.dp),border=BorderStroke(1.dp,color)) {
                         Column(Modifier.padding(9.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                             CockpitLabel("${s.label} ${if(best)"★ BEST" else if(diff!=null && diff>0)"▲" else ""}")
@@ -384,7 +384,7 @@ private fun RecordedSectorCard(data:RecordedTimeline,sector:SectorDefinition,rep
     val ref=report.laps.firstOrNull {it.lapId==data.reference?.id}?.sectors?.firstOrNull {it.sectorIndex==sector.index}
     val diff=current?.timeSeconds?.let {t->ref?.timeSeconds?.let {t-it}}
     val c=LocalTelemetryColors.current;val scheme=MaterialTheme.colorScheme
-    Surface(onClick={seek(data.progressAtDistance(sector.apexDistanceM))},shape=RoundedCornerShape(14.dp),
+    CockpitActionSurface(onClick={seek(data.progressAtDistance(sector.apexDistanceM))},shape=RoundedCornerShape(14.dp),
         border=BorderStroke(1.dp,scheme.outline),modifier=Modifier.fillMaxWidth().semantics {contentDescription="${sector.label}. Jump to sector"}) {
         Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
@@ -397,7 +397,7 @@ private fun RecordedSectorCard(data:RecordedTimeline,sector:SectorDefinition,rep
                     Column {CockpitLabel(label);CockpitNumber(value,12)}
                 }
             }
-            TextButton(onClick=onDetails,contentPadding=PaddingValues(0.dp)) {Text("SECTOR DETAILS",fontSize=10.sp)}
+            CockpitTextButton(onClick=onDetails,contentPadding=PaddingValues(0.dp)) {Text("SECTOR DETAILS",fontSize=10.sp)}
         }
     }
 }

@@ -31,6 +31,8 @@
     .badge, .controls, .credit, #editor, button { font-family:Arial,sans-serif;font-variant-numeric:tabular-nums; }
     button { color:var(--text);background:var(--inset);border:1px solid var(--outline);border-radius:10px; }
     button.follow { background:var(--inset);color:var(--primary); }
+    button:active, button.press-feedback { background:var(--primary);color:var(--bg);box-shadow:0 0 0 2px var(--primary); }
+    button:focus-visible { outline:2px solid var(--primary);outline-offset:2px; }
     .credit a { color:var(--primary); }
   </style>
 </head>
@@ -55,6 +57,14 @@
   <div class="credit" id="credit">&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></div>
   <script>
     "use strict";
+    document.querySelectorAll('button').forEach(button => {
+      let clearFeedback;
+      button.addEventListener('click', () => {
+        clearTimeout(clearFeedback);
+        button.classList.add('press-feedback');
+        clearFeedback = setTimeout(() => button.classList.remove('press-feedback'), 220);
+      });
+    });
     const canvas = document.getElementById("map");
     const context = canvas.getContext("2d");
     let cockpitBackground = '#0E1116';

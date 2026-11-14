@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -58,7 +57,7 @@ class CameraTestActivity : Activity() {
         label("SDK-reported state needs comparison with the camera screen. Minimal mode disables GPS injection, preview and clock traffic. Stop can queue behind Start. END TEST saves logs after stop, with a 30-second limit.")
         status = label("Connecting to recorder…")
         fun button(title: String, action: () -> Unit) {
-            box.addView(Button(this).apply { text = title; setOnClickListener { action() } })
+            box.addView(PressFeedbackButton(this).apply { text = title; setOnClickListener { action() } })
         }
         fun command(title: String, name: String) = button(title) { send(name) }
         command("OPEN TEST LOG", "open")
