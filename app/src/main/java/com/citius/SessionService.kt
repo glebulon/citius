@@ -921,7 +921,7 @@ class SessionService : Service() {
             state.busy || cameraArbiter?.inFlight == true)
         if (decision == RecordingFinalization.Decision.PHONE_UNCONFIRMED) {
             closing.event("recorder", "PHONE VIDEO UNCONFIRMED: 30 s finalization deadline; telemetry saved. " +
-                "Unfinished .mp4.part excluded from sharing; staging blocked until phone camera settles.")
+                "Unfinished phone videos excluded from sharing; staging blocked until phone camera settles.")
         }
         if (unconfirmed) {
             cameraStopUnconfirmed = true

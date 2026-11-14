@@ -29,12 +29,13 @@ class LogFileProvider : ContentProvider() {
         sortOrder: String?
     ): Cursor {
         val file = resolveFile(uri)
+        val reference = if (file.isFile) null else SessionStore.readVideoReference(SessionStore.videoReferenceFile(file))
         val display = uri.getQueryParameter("n") ?: file.name
         val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
         val row = Array<Any?>(cols.size) { i ->
             when (cols[i]) {
                 OpenableColumns.DISPLAY_NAME -> display
-                OpenableColumns.SIZE -> file.length()
+                OpenableColumns.SIZE -> reference?.sizeBytes ?: file.length()
                 else -> null
             }
         }
@@ -56,8 +57,10 @@ class LogFileProvider : ContentProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         if (mode != "r") throw SecurityException("LogFileProvider is read-only")
         val file = resolveFile(uri)
-        if (!file.isFile) throw FileNotFoundException(uri.toString())
-        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        if (file.isFile) return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val reference = SessionStore.readVideoReference(SessionStore.videoReferenceFile(file))
+            ?: throw FileNotFoundException(uri.toString())
+        return PhoneVideoGallery.openReference(context ?: throw FileNotFoundException("No context"), reference)
     }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null

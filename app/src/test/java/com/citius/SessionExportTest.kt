@@ -83,6 +83,8 @@ class SessionExportTest {
     @Test
     fun excludedFromZipCoversVideosAndArchives() {
         assertTrue(SessionExport.excludedFromZip("run-001.mp4"))
+        assertTrue(SessionExport.excludedFromZip("run-001.mp4.uri"))
+        assertTrue(SessionExport.excludedFromZip("run-001.mp4.uri.part"))
         assertTrue(SessionExport.excludedFromZip("session-1.zip"))
         assertFalse(SessionExport.excludedFromZip("run-001.csv"))
         assertFalse(SessionExport.excludedFromZip("session.txt"))

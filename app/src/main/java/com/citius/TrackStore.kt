@@ -1,6 +1,7 @@
 package com.citius
 
 import java.io.File
+import java.nio.file.Files
 
 /**
  * Named, reusable autocross courses ("tracks"), stored as `course.txt`-format
@@ -21,14 +22,27 @@ object TrackStore {
             .sortedBy { it.name.lowercase() }
 
     fun save(root: File, name: String, course: Course): Track {
-        val clean = name.trim().ifEmpty { "Track" }
-            .replace(Regex("""[^\w .\-()]"""), "_").take(60)
         val folder = dir(root).apply { mkdirs() }
-        var file = File(folder, "$clean.txt")
-        var suffix = 2
-        while (file.exists()) file = File(folder, "$clean-${suffix++}.txt")
+        val file = availableFile(folder, name)
         file.writeText(AutocrossSession.courseText(course))
         return Track(file.nameWithoutExtension, file, course)
+    }
+
+    /** Moves only the saved track; recorded sessions retain their own course metadata. */
+    fun rename(track: Track, name: String): Track {
+        require(name.isNotBlank()) { "Enter a track name." }
+        val file = availableFile(track.file.parentFile!!, name, track.file)
+        if (file != track.file) Files.move(track.file.toPath(), file.toPath())
+        return Track(file.nameWithoutExtension, file, track.course)
+    }
+
+    private fun availableFile(folder: File, name: String, current: File? = null): File {
+        val clean = name.trim().ifEmpty { "Track" }
+            .replace(Regex("""[^\w .\-()]"""), "_").take(60)
+        var file = File(folder, "$clean.txt")
+        var suffix = 2
+        while (file.exists() && file != current) file = File(folder, "$clean-${suffix++}.txt")
+        return file
     }
 
     fun delete(track: Track) = track.file.delete()

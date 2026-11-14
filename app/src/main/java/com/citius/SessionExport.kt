@@ -49,7 +49,8 @@ object SessionExport {
     /** True for names that must stay out of session archives. */
     fun excludedFromZip(name: String): Boolean {
         val lower = name.lowercase(Locale.US)
-        return lower.endsWith(".mp4") || lower.endsWith(".zip")
+        return lower.endsWith(".mp4") || lower.endsWith(".zip") ||
+            lower.endsWith(".mp4.uri") || lower.endsWith(".mp4.uri.part")
     }
 
     /**

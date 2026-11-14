@@ -22,6 +22,22 @@ class SessionStoreTest {
         assertEquals(setOf("20261114-010000.csv", "run-002.mp4"), info.shareable.map { it.name }.toSet())
     }
 
+    @Test fun dcimReferencesAreCountedWithoutTreatingPendingOrBrokenLinksAsVideos() {
+        val dir = session("20261114-010000", mapOf(
+            "20261114-010000.csv" to "telemetry",
+            "run-001.mp4.uri" to "uri=content://media/external_primary/video/media/123\nsize_bytes=9000\n",
+            "run-002.mp4.uri.part" to "uri=content://media/external_primary/video/media/124\nsize_bytes=0\n",
+            "run-003.mp4.uri" to "broken metadata",
+            "run-004.mp4" to "legacy"
+        ))
+        val info = SessionStore.info(dir)
+        assertEquals(2, info.videoCount)
+        assertEquals(9006L, info.videoBytes)
+        assertEquals("run-001.mp4", info.galleryVideos.single().name)
+        assertEquals("content://media/external_primary/video/media/123", info.galleryVideos.single().uri)
+        assertEquals(listOf("run-004.mp4"), info.videos.map { it.name })
+    }
+
     private fun session(name: String, files: Map<String, String>): File {
         val dir = File(tmp.root, name)
         dir.mkdirs()

@@ -20,6 +20,7 @@ import android.os.Looper
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -35,9 +36,9 @@ data class PhoneCameraState(
 
 /**
  * The phone's built-in camera as a second recorder next to the Insta360:
- * Camera2 preview into a TextureView plus a MediaRecorder writing `<stem>.mp4`
- * into the session folder. All camera work is serialized on one background
- * thread; state changes are delivered on the main thread.
+ * Camera2 preview into a TextureView plus a MediaRecorder writing directly into
+ * DCIM/Citius. Sessions retain a small video link. Camera work is serialized on
+ * one background thread; state changes are delivered on the main thread.
  *
  * [start]/[stop] are safe to call from the main thread at any time: a stop
  * issued while a start is still opening its capture session cancels that
@@ -71,7 +72,8 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
     private var session: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
     private var recorder: MediaRecorder? = null
-    private var recordingFile: File? = null
+    private var preparingRecorder: MediaRecorder? = null
+    private var recordingOutput: PhoneVideoGallery.Recording? = null
     private var opening = false
     private var starting = false
     private var cancelRequested = false
@@ -149,7 +151,8 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
     }
 
     /**
-     * Records into [file]. If the camera is already recording this is a no-op;
+     * Records into DCIM and links the video to the session's logical [file].
+     * If the camera is already recording this is a no-op;
      * if a stop is pending it runs first (same worker queue, so order holds).
      */
     fun start(file: File) {
@@ -345,23 +348,30 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
         }
         starting = true
         cancelRequested = false
-        // Only a successfully stopped MediaRecorder becomes a shareable MP4.
-        val partial = File(file.parentFile, file.name + ".part")
-        recordingFile = partial
+        // DCIM holds the recorder output from the start. Publish only after a successful stop.
         update { copy(busy = true, status = "Starting video") }
         try {
+            val output = PhoneVideoGallery.create(app, file)
+            recordingOutput = output
             val withAudio = app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
-            val rec = buildRecorder(partial, withAudio)
+            val rec = buildRecorder(output.descriptor.fileDescriptor, withAudio)
+            preparingRecorder = rec
             rec.prepare()
             val surfaces = listOfNotNull(previewSurface, rec.surface)
             dev.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
+                    if (recordingOutput !== output) {
+                        configured.close()
+                        runCatching { rec.release() }
+                        return
+                    }
                     starting = false
+                    preparingRecorder = null
                     if (device !== dev || closed || cancelRequested) {
                         configured.close()
                         runCatching { rec.release() }
-                        recordingFile = null
+                        discardRecording()
                         if (!closed && wantEnabled) startPreviewSession()
                         update { copy(busy = false, status = if (wantEnabled) "Preview" else "Off") }
                         return
@@ -386,7 +396,7 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
                     }
                     val after = PhoneStamp.now()
                     timing?.record("phone_startCapture", before, after, failure,
-                        "file=${file.name}; audio=$withAudio")
+                        "file=${file.name}; uri=${output.uri}; audio=$withAudio")
                     if (failure == null) {
                         recorder = rec
                         update {
@@ -401,9 +411,15 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
                 }
 
                 override fun onConfigureFailed(failed: CameraCaptureSession) {
+                    if (recordingOutput !== output) {
+                        failed.close()
+                        runCatching { rec.release() }
+                        return
+                    }
                     starting = false
+                    preparingRecorder = null
                     runCatching { rec.release() }
-                    recordingFile = null
+                    discardRecording()
                     update { copy(busy = false, status = "Capture session failed") }
                     event("start failed: capture session could not be configured")
                     val stamp = PhoneStamp.now()
@@ -413,7 +429,9 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
             }, worker)
         } catch (error: Exception) {
             starting = false
-            recordingFile = null
+            runCatching { preparingRecorder?.release() }
+            preparingRecorder = null
+            discardRecording()
             val stamp = PhoneStamp.now()
             timing?.record("phone_startCapture", stamp, stamp, error, "file=${file.name}")
             update { copy(busy = false, status = "Start error: ${describe(error)}") }
@@ -423,18 +441,25 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
 
     private fun failStart(rec: MediaRecorder, failure: Throwable?) {
         runCatching { rec.release() }
-        recordingFile = null
+        discardRecording()
         update { copy(busy = false, status = "Start error: ${describe(failure ?: IllegalStateException())}") }
         event("start failed: ${describe(failure ?: IllegalStateException("unknown"))}")
         startPreviewSession()
+    }
+
+    private fun discardRecording() {
+        val output = recordingOutput
+        recordingOutput = null
+        runCatching { output?.discard() }
+            .onFailure { event("Could not remove unfinished DCIM video: ${describe(it)}") }
     }
 
     /** [why] is only for the event log. Safe to call when not recording. */
     private fun stopLocked(why: String) {
         val rec = recorder ?: return
         recorder = null
-        val file = recordingFile
-        recordingFile = null
+        val output = recordingOutput
+        recordingOutput = null
         val before = PhoneStamp.now()
         var failure: Throwable? = null
         try {
@@ -444,15 +469,23 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
             failure = error
         }
         val after = PhoneStamp.now()
-        timing?.record("phone_stopCapture", before, after, failure, "file=${file?.name ?: ""}; $why")
+        timing?.record("phone_stopCapture", before, after, failure,
+            "file=${output?.sessionFile?.name ?: ""}; uri=${output?.uri ?: ""}; $why")
         runCatching { rec.reset() }
         runCatching { rec.release() }
-        if (failure == null && file != null) {
-            val completed = File(file.parentFile, file.name.removeSuffix(".part"))
-            if (!file.renameTo(completed)) failure = IllegalStateException("Could not finalize ${completed.name}")
+        if (failure == null && output != null) {
+            // Only closes the descriptor, publishes the media entry and stores its session link.
+            runCatching { output.finish() }.onFailure { failure = it }
+        } else {
+            runCatching { output?.discard() }
+                .onFailure { event("Could not remove unfinished DCIM video: ${describe(it)}") }
         }
-        if (failure != null) event("stop error ($why): ${describe(failure)}")
-        else event("stopped ${file?.name ?: "video"} ($why)")
+        if (failure != null) {
+            event("stop error ($why): ${describe(failure!!)}")
+            val error = failure!!
+            main.post { Toast.makeText(app, "Phone video could not be finalized: ${describe(error)}",
+                Toast.LENGTH_LONG).show() }
+        } else event("saved ${output?.uri ?: "video"} ($why)")
         if (wantEnabled && !closed) startPreviewSession()
         update { copy(busy = false, recording = false, status = if (wantEnabled) "Preview" else "Off") }
     }
@@ -469,29 +502,41 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
         return (sensor - displayDeg * sign + 360) % 360
     }
 
-    private fun buildRecorder(file: File, withAudio: Boolean): MediaRecorder {
+    private fun buildRecorder(output: java.io.FileDescriptor, withAudio: Boolean): MediaRecorder {
         @Suppress("DEPRECATION")
         val rec = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(app) else MediaRecorder()
-        val p = profile
-        if (withAudio) rec.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
-        rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-        rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-        if (withAudio) {
-            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            rec.setAudioEncodingBitRate(p?.audioBitRate ?: 128_000)
-            rec.setAudioSamplingRate(p?.audioSampleRate ?: 48_000)
-            rec.setAudioChannels(p?.audioChannels ?: 2)
+        try {
+            val p = profile
+            if (withAudio) rec.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+            rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            if (withAudio) {
+                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                rec.setAudioEncodingBitRate(p?.audioBitRate ?: 128_000)
+                rec.setAudioSamplingRate(p?.audioSampleRate ?: 48_000)
+                rec.setAudioChannels(p?.audioChannels ?: 2)
+            }
+            rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            rec.setVideoEncodingBitRate(p?.videoBitRate ?: 12_000_000)
+            rec.setVideoFrameRate(p?.videoFrameRate ?: 30)
+            rec.setVideoSize(videoSize.width, videoSize.height)
+            rec.setOrientationHint(orientationHint())
+            rec.setOutputFile(output)
+            return rec
+        } catch (error: Exception) {
+            runCatching { rec.release() }
+            throw error
         }
-        rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-        rec.setVideoEncodingBitRate(p?.videoBitRate ?: 12_000_000)
-        rec.setVideoFrameRate(p?.videoFrameRate ?: 30)
-        rec.setVideoSize(videoSize.width, videoSize.height)
-        rec.setOrientationHint(orientationHint())
-        rec.setOutputFile(file.absolutePath)
-        return rec
     }
 
     private fun closeLocked() {
+        // Closing while Camera2 configures a start must also remove its pending DCIM output.
+        runCatching { preparingRecorder?.release() }
+        preparingRecorder = null
+        if (starting) {
+            starting = false
+            discardRecording()
+        }
         runCatching { session?.close() }
         session = null
         if (device != null) {

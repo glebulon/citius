@@ -177,11 +177,34 @@ h1 > span {
 }
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 346px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 460px);
+  grid-template-areas:
+    "files files"
+    "preview timing"
+    "chart chart"
+    "export support";
   gap: 22px;
   align-items: start;
 }
-.main-column,
+.files-panel {
+  grid-area: files;
+}
+.preview-panel {
+  grid-area: preview;
+}
+.chart-panel {
+  grid-area: chart;
+}
+.timing-panel {
+  grid-area: timing;
+  min-width: 0;
+}
+.export-panel {
+  grid-area: export;
+}
+.side-column {
+  grid-area: support;
+}
 .side-column {
   display: flex;
   flex-direction: column;
@@ -189,6 +212,7 @@ h1 > span {
   min-width: 0;
 }
 .panel {
+  min-width: 0;
   background: var(--panel);
   border: 1px solid var(--edge);
   border-radius: 8px;
@@ -252,12 +276,13 @@ h1 > span {
 }
 .video-stage {
   background: var(--video-bg);
+  width: 100%;
   aspect-ratio: 16/9;
   display: flex;
   align-items: center;
   justify-content: center;
   position: relative;
-  min-height: 220px;
+  min-height: 260px;
   overflow: hidden;
 }
 .video-stage video {
@@ -446,21 +471,23 @@ h1 > span {
   font-size: 9px;
 }
 .chart-foot #chart-note {
-  font:
-    9px var(--sans);
+  font: 9px var(--sans);
   text-align: center;
 }
 .timing-panel .panel-head {
+  flex-wrap: wrap;
   padding-bottom: 15px;
 }
 .offset-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 34px;
   align-items: center;
   padding: 2px 22px 22px;
 }
 .offset-title {
-  flex: 1;
+  flex: 1 1 130px;
+  min-width: max-content;
   display: flex;
   flex-direction: column;
 }
@@ -469,19 +496,20 @@ h1 > span {
   letter-spacing: 0.09em;
 }
 .offset-title > strong {
+  white-space: nowrap;
   font-weight: 400;
   font-size: 42px;
   letter-spacing: -0.04em;
   line-height: 1.45;
 }
 .offset-title small {
-  font:
-    17px var(--sans);
+  font: 17px var(--sans);
   color: var(--faint);
   margin-left: 5px;
 }
 .offset-controls {
   width: 210px;
+  max-width: 100%;
 }
 .offset-controls label {
   font-size: 10px;
@@ -534,7 +562,7 @@ h1 > span {
 }
 .direction-cards {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 10px;
   padding: 0 22px 19px;
 }
@@ -575,6 +603,7 @@ h1 > span {
 }
 .suggestion {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   justify-content: space-between;
@@ -615,6 +644,7 @@ h1 > span {
 .timing-footer {
   padding: 14px 22px;
   display: flex;
+  flex-wrap: wrap;
   gap: 16px;
   align-items: start;
   justify-content: space-between;
@@ -664,6 +694,12 @@ h1 > span {
   color: var(--ink);
   text-align: left;
   min-height: 76px;
+}
+.files-panel .file-zone {
+  width: calc(50% - 32px);
+  display: inline-flex;
+  vertical-align: top;
+  margin-right: 0;
 }
 .file-zone:hover,
 .file-zone.dragging {
@@ -958,7 +994,7 @@ input[aria-invalid="true"] {
     display: none;
   }
   .workspace {
-    grid-template-columns: minmax(0, 1fr) 305px;
+    grid-template-columns: minmax(0, 1fr) 360px;
     gap: 16px;
   }
   .direction-cards {
@@ -1032,36 +1068,28 @@ input[aria-invalid="true"] {
     flex-direction: column;
     gap: 18px;
   }
-  .main-column,
   .side-column {
     display: contents;
   }
   .files-panel {
-    order: 0;
     width: 100%;
   }
   .preview-panel {
-    order: 1;
     width: 100%;
   }
   .chart-panel {
-    order: 2;
     width: 100%;
   }
   .timing-panel {
-    order: 3;
     width: 100%;
   }
   .export-panel {
-    order: 4;
     width: 100%;
   }
   .session-panel {
-    order: 5;
     width: 100%;
   }
   .diagnostics {
-    order: 6;
     width: 100%;
   }
   .files-panel .file-zone {
@@ -1104,9 +1132,6 @@ input[aria-invalid="true"] {
     gap: 8px;
     font-size: 9px;
   }
-  .video-stage {
-    min-height: 230px;
-  }
   .timing-footer {
     align-items: start;
   }
@@ -1141,6 +1166,9 @@ input[aria-invalid="true"] {
   }
   .offset-title > strong {
     font-size: 42px;
+  }
+  .offset-title {
+    flex-basis: auto;
   }
   .suggestion {
     flex-direction: column;

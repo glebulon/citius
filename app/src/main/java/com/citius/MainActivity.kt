@@ -256,9 +256,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
             if (Build.VERSION.SDK_INT >= 30) display?.rotation ?: android.view.Surface.ROTATION_0
             else windowManager.defaultDisplay.rotation
         }
-        if (phoneCamEnabled && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            phonePreview.visibility = View.VISIBLE
-            phoneCamera?.enable()
+        if (phoneCamEnabled) {
+            if (hasPhoneCamPermissions()) {
+                phonePreview.visibility = View.VISIBLE
+                phoneCamera?.enable()
+            } else requestPhoneCamPermissions()
         }
         lastFix?.let { showNmea(NmeaEvent.Fix(it)) }
         recorder.lastQuality?.let(::showNmea)
@@ -475,7 +477,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             LinearLayout.LayoutParams(dp(64), dp(42)))
         cameraPanel.addView(cameraRow, rowHeight(48))
 
-        // Phone's built-in camera — records <stem>.mp4 next to each log
+        // Phone's built-in camera — records directly into DCIM/Citius.
         val phonePanel = panelLayout()
         content.addView(phonePanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         val phoneRow = LinearLayout(this).apply {
@@ -520,8 +522,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun requestPhoneCamPermissions() {
-        val needed = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        val needed = buildList {
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT <= 28) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (needed.isEmpty()) {
             enablePhoneCam()
         } else {
@@ -529,6 +534,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
             requestPermissions(needed.toTypedArray(), PERMISSION_REQUEST)
         }
     }
+
+    private fun hasPhoneCamPermissions(): Boolean =
+        checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
+            (Build.VERSION.SDK_INT >= 29 ||
+                checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED)
 
     private fun enablePhoneCam() {
         recorder.phoneCamEnabled = true
@@ -544,8 +554,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         phonePreview.visibility = View.GONE
         renderPhoneCamera(phoneCamera?.state ?: PhoneCameraState())
     }
-
-    /** Starts phone video into this log's `<stem>.mp4`, if the phone cam is enabled. */
 
     private fun renderPhoneCamera(state: PhoneCameraState) {
         if (!::phoneStatus.isInitialized) return
@@ -633,7 +641,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun showSessionManager(sessions: List<SessionStore.Info>, checked: BooleanArray) {
         val items = sessions.map {
             "${it.name}   ${SessionStore.formatSize(it.sizeBytes)}" +
-                (if (it.videos.isEmpty()) "" else
+                (if (it.videoCount == 0) "" else
                     "  + phone video ${SessionStore.formatSize(it.videoBytes)} (shared separately)") +
                 if (it.hasData) "" else "  (incomplete)"
         }.toTypedArray()
@@ -697,7 +705,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
             if (dirs.size > 10) "\n…and ${dirs.size - 10} more" else ""
         AlertDialog.Builder(this)
             .setTitle("Delete ${dirs.size} session${if (dirs.size == 1) "" else "s"}?")
-            .setMessage("This permanently removes:\n$names")
+            .setMessage("This permanently removes:\n$names" +
+                if (dirs.any { SessionStore.info(it).galleryVideos.isNotEmpty() })
+                    "\n\nVideos in DCIM/Citius stay in your gallery." else "")
             .setPositiveButton("DELETE") { _, _ ->
                 deleteSessions(dirs)
                 onDeleted()
@@ -749,9 +759,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 shareSessionZip(dir, files, suffix = "csv", emailOnly = false, title = info.title)
             }
         }
-        if (info.videos.isNotEmpty()) {
-            actions += "Share phone video (${info.videos.size} .MP4)" to {
-                shareSessionVideos(dir, info.videos)
+        if (info.videoCount > 0) {
+            actions += "Share phone video (${info.videoCount} .MP4)" to {
+                shareSessionVideos(dir, info)
             }
         }
         if (info.auxFiles.isNotEmpty()) {
@@ -893,12 +903,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
      * Phone-camera videos export directly (no zip copy) but carry the session
      * name in their display name so `run-001.mp4` from two sessions stays distinct.
      */
-    private fun shareSessionVideos(dir: File, videos: List<File>) {
+    private fun shareSessionVideos(dir: File, info: SessionStore.Info) {
+        val names = info.videos.filter { it.isFile }.map { it.name } + info.galleryVideos.map { it.name }
         sendShare(
-            videos.filter { it.isFile }.map {
+            names.map { name ->
                 ShareItem(
-                    LogFileProvider.uriForFile(this, dir.name, it.name, "${dir.name}-${it.name}"),
-                    "${dir.name}-${it.name}"
+                    LogFileProvider.uriForFile(this, dir.name, name, "${dir.name}-$name"),
+                    "${dir.name}-$name"
                 )
             },
             emailOnly = false
@@ -1127,13 +1138,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
      */
     private fun resumeAutocross(info: SessionStore.Info) = recorder.resumeAutocross(info)
 
-    /** Track management without a session: create a track, or delete one by tapping it. */
+    /** Track management without a session: create, rename or delete a saved track. */
     private fun tracksClicked() {
         val tracks = TrackStore.list(filesDir)
         AlertDialog.Builder(this)
-            .setTitle(if (tracks.isEmpty()) "No saved tracks" else "Tracks — tap one to delete")
+            .setTitle(if (tracks.isEmpty()) "No saved tracks" else "Tracks")
             .setItems((tracks.map { it.name } + "+  Create track...").toTypedArray()) { _, index ->
-                if (index == tracks.size) chooseNewTrackType() else confirmDeleteTrack(tracks[index])
+                if (index == tracks.size) chooseNewTrackType() else showTrackActions(tracks[index])
             }
             .setNegativeButton("Close", null)
             .show()
@@ -1150,6 +1161,45 @@ class MainActivity : androidx.activity.ComponentActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun showTrackActions(track: TrackStore.Track) {
+        AlertDialog.Builder(this)
+            .setTitle(track.name)
+            .setItems(arrayOf("Rename", "Delete")) { _, which ->
+                if (which == 0) renameTrack(track) else confirmDeleteTrack(track)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun renameTrack(track: TrackStore.Track) {
+        val input = EditText(this).apply {
+            hint = "Track name"
+            setSingleLine(true)
+            setText(track.name)
+            selectAll()
+            setTextColor(cream)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Rename track")
+            .setView(input)
+            .setPositiveButton("SAVE", null)
+            .setNegativeButton("Cancel", null)
+            .show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (input.text.isNullOrBlank()) {
+                input.error = "Enter a track name."
+                return@setOnClickListener
+            }
+            runCatching { TrackStore.rename(track, input.text.toString()) }
+                .onSuccess {
+                    dialog.dismiss()
+                    message("Track renamed to '${it.name}'.")
+                    tracksClicked()
+                }
+                .onFailure { input.error = "Could not rename track: ${it.message}" }
+        }
     }
 
     private fun confirmDeleteTrack(track: TrackStore.Track) {
@@ -1192,6 +1242,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun loadCourseDrafts() {
+        trackNameDraft = ""
         val p = getSharedPreferences("autocross", MODE_PRIVATE)
         fun coord(key: String): Double? =
             runCatching { p.getString(key, null)?.toDoubleOrNull() }.getOrNull()
@@ -1287,9 +1338,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private var setupDialog: AlertDialog? = null
     private var bufferEdit: EditText? = null
+    private var trackNameDraft = ""
+    private var trackNameEdit: EditText? = null
 
     /** Reads the open setup dialog's text fields back into the drafts. */
     private fun captureDraftsFrom() {
+        trackNameEdit?.text?.toString()?.trim()?.let { trackNameDraft = it }
         setupEdits["heading1"]?.text?.toString()?.trim()?.let { startDraft.heading = it }
         setupEdits["width1"]?.text?.toString()?.trim()?.let { startDraft.width = it }
         setupEdits["heading2"]?.text?.toString()?.trim()?.let { finishDraft.heading = it }
@@ -1309,6 +1363,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(6), dp(12), dp(6))
         }
+        content.addView(label("Track name", 12, cream, true))
+        trackNameEdit = EditText(this).apply {
+            hint = "e.g. Devens Lot"
+            setSingleLine(true)
+            setText(trackNameDraft)
+            setTextColor(cream)
+        }
+        content.addView(trackNameEdit, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         content.addView(label(
             if (lapping)
                 "Set the Start/Finish gate on the map. Rotate the map so you drive toward the " +
@@ -1456,14 +1518,28 @@ class MainActivity : androidx.activity.ComponentActivity() {
             return
         }
         val course = courseFromDrafts() ?: return
-        if (beginAutoSession(course, "a custom course", null)) promptSaveTrack(course)
+        val track = saveDraftTrack(course) ?: return
+        beginAutoSession(course, "track '${track.name}'", track.name)
     }
 
     /** SAVE TRACK in the setup dialog: name the course without starting a session. */
     private fun saveTrackFromDrafts() {
         val course = courseFromDrafts() ?: return
+        val track = saveDraftTrack(course) ?: return
         setupDialog?.dismiss()
-        promptSaveTrack(course)
+        saveCourseDrafts()
+        message("Track saved as '${track.name}'. Pick it on the next START SESSION.")
+    }
+
+    private fun saveDraftTrack(course: Course): TrackStore.Track? {
+        if (trackNameDraft.isBlank()) {
+            trackNameEdit?.error = "Enter a track name."
+            trackNameEdit?.requestFocus()
+            return null
+        }
+        return runCatching { TrackStore.save(filesDir, trackNameDraft, course) }
+            .onFailure { message("Could not save track: ${it.message}") }
+            .getOrNull()
     }
 
     /** Creates the autocross session folder and arms the timing engine. */
@@ -1474,26 +1550,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
             saveCourseDrafts()
         }
         return started
-    }
-
-    /** Offer to store a freshly-created course as a reusable named track. */
-    private fun promptSaveTrack(course: Course) {
-        val input = EditText(this).apply {
-            hint = "Track name (e.g. Devens Lot)"
-            setTextColor(cream)
-            setBackgroundColor(panel)
-            setPadding(24, 12, 24, 12)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Save this track?")
-            .setMessage("Name it once and reuse it for future sessions without re-placing gates.")
-            .setView(input)
-            .setPositiveButton("SAVE") { _, _ ->
-                val saved = TrackStore.save(filesDir, input.text.toString(), course)
-                message("Track saved as '${saved.name}'. Pick it on the next START SESSION.")
-            }
-            .setNegativeButton("Skip", null)
-            .show()
     }
 
     private fun confirmEndAutocross() {
@@ -1910,10 +1966,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         if (pendingPhoneCamPermission) {
             // Camera is required; the microphone is optional (video-only fallback).
             pendingPhoneCamPermission = false
-            val cameraGranted = permissions.indexOf(Manifest.permission.CAMERA)
-                .takeIf { it >= 0 }?.let { results[it] == PackageManager.PERMISSION_GRANTED } ?: true
-            if (cameraGranted) enablePhoneCam()
-            else message("Phone camera recording needs the Camera permission.")
+            if (hasPhoneCamPermissions()) enablePhoneCam()
+            else {
+                disablePhoneCam()
+                message(if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+                    "Phone camera recording needs the Camera permission."
+                else "Saving phone videos to DCIM needs the Storage permission on Android 9.")
+            }
             return
         }
         val action = pendingPermissionAction

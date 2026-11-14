@@ -8,6 +8,20 @@ import java.util.Locale
  * (see [LogFileProvider.sessionsRoot]). Free of Android types so it stays JVM-testable.
  */
 object SessionStore {
+    data class VideoReference(val name: String, val uri: String, val sizeBytes: Long)
+
+    fun videoReferenceFile(video: File) = File(video.parentFile, video.name + ".uri")
+
+    fun readVideoReference(file: File): VideoReference? = runCatching {
+        if (!file.name.endsWith(".mp4.uri") || !file.isFile) return@runCatching null
+        val lines = file.readLines()
+        val uri = lines.firstOrNull { it.startsWith("uri=") }?.removePrefix("uri=") ?: return@runCatching null
+        if (!uri.startsWith("content://media/") && !uri.startsWith("file:///")) return@runCatching null
+        val size = lines.firstOrNull { it.startsWith("size_bytes=") }
+            ?.removePrefix("size_bytes=")?.toLongOrNull()?.takeIf { it >= 0 } ?: return@runCatching null
+        VideoReference(file.name.removeSuffix(".uri"), uri, size)
+    }.getOrNull()
+
     data class Info(
         val dir: File,
         val name: String,
@@ -33,9 +47,12 @@ object SessionStore {
         /** Phone-camera videos: `<session>.mp4` or per-run `run-NNN.mp4`. */
         val videos: List<File> = emptyList(),
         /** User-assigned session name from the metadata `name=` key, if set. */
-        val title: String? = null
+        val title: String? = null,
+        /** Videos recorded directly into DCIM; only their small links live in this session. */
+        val galleryVideos: List<VideoReference> = emptyList()
     ) {
-        val videoBytes get() = videos.sumOf { it.length() }
+        val videoCount get() = videos.size + galleryVideos.size
+        val videoBytes get() = videos.sumOf { it.length() } + galleryVideos.sumOf { it.sizeBytes }
 
         val displayName get() = title?.let { "$it ($name)" } ?: name
 
@@ -82,7 +99,8 @@ object SessionStore {
                 it.name.matches(AUX_FILE) || it.name.endsWith(".txt") || it.name.endsWith(".log")
             }.sortedBy { it.name },
             videos = children.filter { it.name.endsWith(".mp4") }.sortedBy { it.name },
-            title = readTitle(dir, csv, isAutocross)
+            title = readTitle(dir, csv, isAutocross),
+            galleryVideos = children.mapNotNull(::readVideoReference).sortedBy { it.name }
         )
     }
 

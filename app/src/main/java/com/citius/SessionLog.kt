@@ -81,7 +81,7 @@ class SessionLog private constructor(
     private val tablePrefix: String
 ) : Closeable {
     val csvFile: File = File(dir, "$stem.csv")
-    /** Phone-camera video for this log (`run-NNN.mp4` inside an autocross session). */
+    /** Logical phone-video name; the recorder writes to DCIM and stores a `.mp4.uri` link here. */
     val videoFile: File = File(dir, "$stem.mp4")
 
     private enum class Table(val file: String, val header: String) {
