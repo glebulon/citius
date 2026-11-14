@@ -44,12 +44,11 @@ class SessionService : Service() {
     private var renderPending = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
-    private var wifiAutoRequested = false
     internal var lastRate: RateSnapshot? = null
     internal var lastQuality: NmeaEvent.Quality? = null
     internal var gpsStatusText = "GPS / NOT CONNECTED"
     internal var obdStatusText = "OBD-II / NOT CONNECTED"
-    internal val active get() = session != null || autoEngine != null || pendingRunClose != null
+    internal val active get() = session != null || autoEngine != null || pendingRunClose != null || cameraTestLog != null
 
     internal lateinit var camera: InstaCamera
     internal var phoneCamera: PhoneCamera? = null
@@ -89,19 +88,46 @@ class SessionService : Service() {
     internal var pendingRunClose: SessionLog? = null
     private var runTimingSink: InstaCamera.TimingSink? = null
     internal var cameraArbiter: CameraReconciler? = null
+    private val finalization = RecordingFinalization()
+    internal var cameraStopUnconfirmed = false
+        private set(value) {
+            field = value
+            getSharedPreferences("camera_recovery", MODE_PRIVATE).edit()
+                .putBoolean("stop_unconfirmed", value).apply()
+        }
+    internal var cameraTestLog: SessionLog? = null
+        private set
+    internal var lastCameraTestPath: String? = null
+        private set
+    internal val cameraTestLines = ArrayDeque<String>()
+    private val testRequestIds = linkedSetOf<String>()
+    private var testEnding = false
+    private var finalizationTick: Runnable? = null
+    private var runUsesCamera = false
+    private var restoreCameraOptionsAfterTest = false
 
     override fun onCreate() {
         super.onCreate()
+        cameraStopUnconfirmed = getSharedPreferences("camera_recovery", MODE_PRIVATE)
+            .getBoolean("stop_unconfirmed", false)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Recording", NotificationManager.IMPORTANCE_LOW)
         )
         camera = InstaCamera(application, ::cameraChanged)
         camera.diagnosticSink = { value, phase ->
             (session ?: pendingRunClose)?.cameraDiagnostic(value, phase)
+            cameraTestLog?.cameraDiagnostic(value, phase)
         }
-        camera.events = { line -> (session ?: pendingRunClose)?.event("camera", line) }
+        camera.events = { line ->
+            (session ?: pendingRunClose)?.event("camera", line)
+            cameraTestLog?.event("camera", line)
+            if (cameraTestLog != null) testLine(line)
+        }
+        camera.traceTiming = InstaCamera.TimingSink { action, before, after, failure, detail ->
+            cameraTestLog?.camera(action, before, after, failure, detail)
+        }
         camera.gpsProvider = {
-            lastFix?.let { fix ->
+            freshFix()?.let { fix ->
                 com.arashivision.sdk.camera.api.param.gps.GpsInfo(
                     fix.latitude, fix.longitude, fix.altitudeMeters ?: 0.0, System.currentTimeMillis())
             }
@@ -122,7 +148,8 @@ class SessionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            if (autoEngine != null) endAutocross() else stopLog()
+            if (cameraTestLog != null) cameraTestCommand("end")
+            else if (autoEngine != null) endAutocross() else stopLog()
         }
         // A delayed start command must not leave an idle started service behind.
         if (!active) {
@@ -224,6 +251,7 @@ class SessionService : Service() {
     private fun setObdStatus(text: String) { obdStatusText = text; changed() }
     private fun message(text: String) {
         (session ?: pendingRunClose)?.event("recorder", text)
+        testLine("recorder: $text")
         listener?.onMessage(text)
     }
     private fun onMain(action: () -> Unit) {
@@ -236,6 +264,7 @@ class SessionService : Service() {
     }
 
     internal fun startLog() {
+        if (!canBeginSession()) return
         if (autoEngine != null) {
             message("A session is armed. End it before starting a manual log.")
             return
@@ -253,11 +282,12 @@ class SessionService : Service() {
         val sink = InstaCamera.TimingSink(opened::camera)
         runTimingSink = sink
         camera.timing = sink
+        runUsesCamera = camera.state.connected
         camera.clock = { before, after, mediaTime, phase -> opened.cameraClock(before, after, mediaTime, phase) }
         startGnssClockFor(opened)
         startPhoneCapture(opened)
         if (camera.state.connected && !camera.state.recording) {
-            arbiter().onCameraState(camera.state.busy, camera.state.recording)
+            arbiter().onCameraState(camera.state.busy, camera.state.recording, camera.state.controlAvailable)
             arbiter().want(true)
         }
     }
@@ -283,14 +313,7 @@ class SessionService : Service() {
             return
         }
         val log = session ?: return
-        session = null
-        pendingRunClose = log
-        cameraArbiter?.want(false) // also cancel a delayed restart after an idle report
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
-            arbiter().want(false) // queued behind any in-flight command
-        }
-        stopPhoneCapture()
-        maybeFinalizeRunLog()
+        scheduleLogClose(log)
         renderLog()
     }
 
@@ -395,7 +418,13 @@ class SessionService : Service() {
     private fun handleAutoGpsEvent(event: NmeaEvent) {
         val engine = autoEngine ?: return
         if (event is NmeaEvent.Fix) {
-            if (pendingRunClose != null) return // wait for camera finalization before the next run
+            if (pendingRunClose != null || cameraStopUnconfirmed && session == null) return
+            if (session == null && cameraReadinessError() != null) {
+                // Do not let the engine consume a staging/start crossing while
+                // the camera cannot accept a new recording.
+                engine.breakContinuity()
+                return
+            }
             val deferred = ArrayList<AutoEvent>()
             for (e in engine.feed(event.value)) {
                 if (e is AutoEvent.RecordingStarted) openAutoRun(e) else deferred += e
@@ -414,6 +443,7 @@ class SessionService : Service() {
     }
 
     internal fun resumeAutocross(info: SessionStore.Info) {
+        if (!canBeginSession()) return
         if (autoEngine != null || session != null || pendingRunClose != null) {
             message("A log or session is already active.")
             return
@@ -463,6 +493,7 @@ class SessionService : Service() {
     }
 
     internal fun beginAutoSession(course: Course, description: String, trackName: String?): Boolean {
+        if (!canBeginSession()) return false
         if (session != null || autoEngine != null || pendingRunClose != null) return false
         if (!beginForeground()) return false
         val root = LogFileProvider.sessionsRoot(this)
@@ -522,31 +553,208 @@ class SessionService : Service() {
         renderAuto()
     }
 
+    private fun canBeginSession(): Boolean {
+        val error = if (cameraTestLog != null) "End the camera recording test first." else cameraReadinessError()
+        if (error != null) {
+            message(error)
+            return false
+        }
+        return true
+    }
+
+    private fun cameraReadinessError(): String? {
+        if (phoneCamEnabled && phoneCamera?.state?.let { it.busy || it.recording } == true)
+            return "Wait for the phone camera to finish before staging."
+        return camera.state.let {
+        recordingReadinessError(cameraStopUnconfirmed, it.connected, it.controlAvailable,
+            it.busy || cameraArbiter?.inFlight == true, it.recording, it.scanning)
+        }
+    }
+
+    private fun testLine(line: String) {
+        val text = "${SystemClock.elapsedRealtime()} $line"
+        cameraTestLines.addLast(text)
+        while (cameraTestLines.size > 100) cameraTestLines.removeFirst()
+        android.util.Log.i("CitiusCamTest", text)
+    }
+
+    /** Same service, mutex and reconciler as real sessions; no GPS gate is needed. */
+    internal fun cameraTestCommand(command: String, argument: String = "", requestId: String = "") {
+        if (requestId.isNotBlank() && !testRequestIds.add(requestId)) {
+            testLine("duplicate request ignored: $requestId")
+            return
+        }
+        while (testRequestIds.size > 200) testRequestIds.remove(testRequestIds.first())
+        try {
+            if (command == "status") {
+                testLine(cameraTestStatus())
+                cameraTestLog?.event("test", "status ${cameraTestStatus()}")
+                return
+            }
+            check(session == null && autoEngine == null && pendingRunClose == null) {
+                "End the active session before running camera tests"
+            }
+            if (cameraTestLog == null) {
+                check(command !in listOf("end", "save")) { "No camera test is open" }
+                if (!beginForeground()) {
+                    testLine("Camera test could not start; see the foreground-service error above")
+                    return
+                }
+                val root = java.io.File(getExternalFilesDir(null) ?: filesDir, "camera-tests")
+                cameraTestLog = SessionLog.start(root, sessionMetadata() + ("track" to "camera-test"))
+                val log = cameraTestLog!!
+                camera.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
+                lastCameraTestPath = cameraTestLog!!.dir.absolutePath
+                testEnding = false
+                if (!camera.state.recording && !camera.state.busy) camera.configureTest(InstaCamera.TestOptions())
+                cameraTestLog?.event("test", "opened; options=${camera.testOptions ?: "production (camera already active)"}")
+            }
+            testLine("request=$requestId command=$command $argument")
+            cameraTestLog?.event("test", "request=$requestId command=$command $argument")
+            check(!testEnding || command in listOf("stop", "retry", "save", "note", "end")) { "Test is ending; wait for stop or save its logs" }
+            when (command) {
+                "open" -> Unit
+                "start" -> {
+                    check(cameraReadinessError() == null) { cameraReadinessError()!! }
+                    check(camera.state.connected) { "Connect the camera first" }
+                    arbiter().onCameraState(camera.state.busy, camera.state.recording, camera.state.controlAvailable)
+                    arbiter().want(true)
+                }
+                "stop" -> {
+                    check(camera.state.connected) { "Connect the camera first" }
+                    arbiter().onCameraState(camera.state.busy, camera.state.recording, camera.state.controlAvailable)
+                    if (arbiter().desired == false && arbiter().failed) arbiter().retry()
+                    else arbiter().want(false)
+                }
+                "retry" -> testLine(if (arbiter().retry()) "Retry requested" else "No failed idle command to retry")
+                "scan" -> camera.scan { devices -> devices.forEach {
+                    val line = "found name=${it.name} address=${it.address}"
+                    testLine(line)
+                    cameraTestLog?.event("test", line)
+                } }
+                "connect" -> camera.connect(argument)
+                "wifi" -> switchCameraToWifi()
+                "ble" -> {
+                    check(!camera.state.busy && !camera.state.recording) { "Stop before changing transport" }
+                    check(!cameraStopUnconfirmed) { "Camera stop is unconfirmed" }
+                    disconnectCamera()
+                    testLine("Disconnected; scan and connect to use BLE")
+                }
+                "minimal", "production", "gps", "preview", "clocks", "poll", "no-poll" -> {
+                    check(!camera.state.busy && !camera.state.recording && cameraArbiter?.inFlight != true) { "Stop before changing test options" }
+                    arbiter().want(null)
+                    val options = camera.testOptions ?: InstaCamera.TestOptions(true, true, true, true)
+                    camera.configureTest(when (command) {
+                        "minimal" -> InstaCamera.TestOptions()
+                        "production" -> null
+                        "gps" -> options.copy(gps = argument != "off")
+                        "preview" -> options.copy(preview = argument != "off")
+                        "clocks" -> options.copy(clocks = argument != "off")
+                        else -> options.copy(polling = command == "poll")
+                    })
+                }
+                "note" -> cameraTestLog?.event("observation", argument)
+                "end" -> {
+                    if (!testEnding) {
+                        testEnding = true
+                        val log = cameraTestLog
+                        handler.postDelayed({ if (cameraTestLog === log && testEnding) finishCameraTest(unconfirmed = true) }, 30_000)
+                    }
+                    if (camera.state.connected) arbiter().want(false)
+                    maybeEndCameraTest()
+                }
+                "save" -> {
+                    // Explicit escape hatch: files can close even with a dead camera.
+                    if (camera.state.connected) arbiter().want(false)
+                    finishCameraTest(unconfirmed = camera.state.linkLost || camera.state.captureUncertain || camera.state.recording || camera.state.busy || cameraArbiter?.inFlight == true)
+                }
+                else -> error("Unknown camera test command: $command")
+            }
+        } catch (error: Exception) {
+            val line = "REJECTED $command: ${error.message}"
+            testLine(line)
+            cameraTestLog?.event("test", line)
+            if (cameraTestLog == null) releaseIfIdle()
+        }
+        changed()
+    }
+
+    internal fun cameraTestStatus(): String {
+        val s = camera.state
+        return "connected=${s.connected} transport=${if (s.wifi) "WiFi" else "BLE"} link=${if (s.linkLost) "LOST" else "ok"} " +
+            "recording=${if (s.linkLost || s.captureUncertain) "UNKNOWN (last=${s.recording})" else s.recording} busy=${s.busy}\n" +
+            "desired=${cameraArbiter?.desired} inFlight=${cameraArbiter?.inFlight} failed=${cameraArbiter?.failed} stopUnconfirmed=$cameraStopUnconfirmed\n" +
+            "options=${camera.testOptions ?: "production"}\n${s.status}\nlog=${lastCameraTestPath ?: "none"}"
+    }
+
+    private fun maybeEndCameraTest() {
+        if (!testEnding || cameraTestLog == null) return
+        val s = camera.state
+        if (!s.busy && !s.linkLost && !s.captureUncertain && !s.recording && cameraArbiter?.inFlight != true)
+            finishCameraTest(unconfirmed = false)
+    }
+
+    private fun finishCameraTest(unconfirmed: Boolean) {
+        val log = cameraTestLog ?: return
+        log.event("test", if (unconfirmed) "CAMERA STOP UNCONFIRMED; camera may still be recording" else "Test saved; camera idle")
+        cameraStopUnconfirmed = cameraStopUnconfirmed || unconfirmed
+        cameraTestLog = null
+        camera.clock = null
+        testEnding = false
+        if (!unconfirmed) cameraArbiter?.want(null)
+        if (!camera.state.recording && !camera.state.busy) camera.configureTest(null)
+        else restoreCameraOptionsAfterTest = true
+        log.close()
+        testLine("SAVED ${log.dir.absolutePath}; cameraStopUnconfirmed=$cameraStopUnconfirmed")
+        releaseIfIdle()
+        changed()
+    }
+
     internal fun arbiter(): CameraReconciler = cameraArbiter ?: CameraReconciler(
         schedule = { delayMs, task -> handler.postDelayed(task, delayMs) },
         issueStart = { settled ->
             (session ?: pendingRunClose)?.event("camera", "reconciler: start requested")
             try {
                 camera.startRecording(afterAttempt = {
-                    settled()
-                    maybeFinalizeRunLog()
+                    cameraAttemptSettled(settled)
                 })
             } catch (error: IllegalStateException) {
-                settled()
+                cameraAttemptSettled(settled)
             }
         },
         issueStop = { settled ->
             (session ?: pendingRunClose)?.event("camera", "reconciler: stop requested")
             try {
                 camera.stopRecording {
-                    settled()
-                    maybeFinalizeRunLog()
+                    cameraAttemptSettled(settled)
                 }
             } catch (error: IllegalStateException) {
-                settled()
+                cameraAttemptSettled(settled)
             }
         }
     ).also { cameraArbiter = it }
+
+    private fun cameraAttemptSettled(settled: () -> Unit) {
+        settled()
+        // busy=false is published before the reconciler clears inFlight.
+        // A subsequent unchanged poll need not publish another state, so all
+        // close/recovery decisions must also run after command settlement.
+        confirmCameraRecovery()
+        maybeFinalizeRunLog()
+        maybeEndCameraTest()
+        changed()
+    }
+
+    private fun confirmCameraRecovery() {
+        val state = camera.state
+        if (cameraStopUnconfirmed && state.controlAvailable && !state.recording &&
+            !state.busy && cameraArbiter?.inFlight != true) {
+            cameraStopUnconfirmed = false
+            cameraArbiter?.want(null)
+            autoEngine?.breakContinuity()
+            message("Camera reports idle; recording controls are available again.")
+        }
+    }
 
     private fun openAutoRun(event: AutoEvent.RecordingStarted) {
         val auto = autoSession ?: return
@@ -569,6 +777,7 @@ class SessionService : Service() {
         autoTimingFinishUtc = null
         session = log
         log.lapIndex = event.runIndex
+        runUsesCamera = camera.state.connected
         camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
         log.event("autocross",
@@ -586,7 +795,7 @@ class SessionService : Service() {
             runTimingSink = sink
             camera.timing = sink
             camera.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
-            arbiter().onCameraState(camera.state.busy, camera.state.recording)
+            arbiter().onCameraState(camera.state.busy, camera.state.recording, camera.state.controlAvailable)
             arbiter().want(true)
         }
         startGnssClockFor(log)
@@ -596,6 +805,10 @@ class SessionService : Service() {
     internal fun stageNow() {
         val engine = autoEngine ?: return
         if (pendingRunClose != null || session != null) return
+        cameraReadinessError()?.let {
+            message("The session is still armed. $it")
+            return
+        }
         val fix = freshFix() ?: run { message("Connect GPS before staging a run."); return }
         val utc = GpsAccelTracker.utcSeconds(fix.utc) ?: return
         engine.stage(utc, SystemClock.elapsedRealtimeNanos())?.let {
@@ -608,6 +821,7 @@ class SessionService : Service() {
         when (event) {
             is AutoEvent.RecordingStarted -> Unit // handled eagerly in handleAutoGpsEvent
             is AutoEvent.TimingStarted -> {
+                session?.lapTiming("start", event.runIndex, event.utcSeconds, event.receivedNanos)
                 autoTimingStartUtc = event.utcSeconds
                 autoTimingStartNanos = event.receivedNanos
                 autoTimingFinishUtc = null // new lap/run clears the previous finish
@@ -619,6 +833,7 @@ class SessionService : Service() {
                     event.receivedNanos)
             }
             is AutoEvent.TimingFinished -> {
+                session?.lapTiming("finish", event.runIndex, event.utcSeconds, event.receivedNanos, event.durationSeconds)
                 autoTimingFinishUtc = event.utcSeconds
                 if (event.durationSeconds > 0.0 &&
                     event.durationSeconds < (bestLapSeconds ?: Double.MAX_VALUE)) {
@@ -674,8 +889,19 @@ class SessionService : Service() {
     private fun scheduleLogClose(log: SessionLog) {
         pendingRunClose = log
         if (session === log) session = null
-        cameraArbiter?.want(false)
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) {
+        finalization.begin(SystemClock.elapsedRealtimeNanos())
+        finalizationTick?.let(handler::removeCallbacks)
+        val tick = object : Runnable {
+            override fun run() {
+                if (pendingRunClose !== log) return
+                maybeFinalizeRunLog()
+                if (pendingRunClose === log) handler.postDelayed(this, 500)
+            }
+        }
+        finalizationTick = tick
+        handler.postDelayed(tick, 500)
+        if (runUsesCamera) cameraArbiter?.want(false)
+        if (runUsesCamera && camera.state.connected && (camera.state.recording || camera.state.busy)) {
             arbiter().want(false)
         }
         stopPhoneCapture()
@@ -684,10 +910,31 @@ class SessionService : Service() {
 
     private fun maybeFinalizeRunLog() {
         val closing = pendingRunClose ?: return
-        if (cameraArbiter?.inFlight == true) return
-        if (camera.state.connected && (camera.state.recording || camera.state.busy)) return
-        if (phoneCamera?.state?.let { it.recording || it.busy } == true) return
+        val state = camera.state
+        val decision = finalization.decide(SystemClock.elapsedRealtimeNanos(),
+            cameraAvailable = !runUsesCamera || state.controlAvailable,
+            cameraRecording = runUsesCamera && state.recording, cameraBusy = runUsesCamera && state.busy,
+            commandInFlight = runUsesCamera && cameraArbiter?.inFlight == true,
+            phoneBusy = phoneCamera?.state?.let { it.recording || it.busy } == true)
+        if (decision == RecordingFinalization.Decision.WAIT) return
+        val unconfirmed = runUsesCamera && (!state.controlAvailable || state.recording ||
+            state.busy || cameraArbiter?.inFlight == true)
+        if (decision == RecordingFinalization.Decision.PHONE_UNCONFIRMED) {
+            closing.event("recorder", "PHONE VIDEO UNCONFIRMED: 30 s finalization deadline; telemetry saved. " +
+                "Unfinished .mp4.part excluded from sharing; staging blocked until phone camera settles.")
+        }
+        if (unconfirmed) {
+            cameraStopUnconfirmed = true
+            closing.event("recorder", "CAMERA STOP UNCONFIRMED: 30 s finalization deadline; telemetry saved. " +
+                "Camera may still be recording. Reconnect or stop it physically.")
+            // Preserve the armed session. GPS/manual staging waits for recovery;
+            // only END SESSION disarms it.
+        } else closing.event("recorder", "Finalization complete; external camera idle or unused")
         pendingRunClose = null
+        runUsesCamera = false
+        finalization.clear()
+        finalizationTick?.let(handler::removeCallbacks)
+        finalizationTick = null
         val sink = runTimingSink
         runTimingSink = null
         if (camera.timing === sink) {
@@ -696,13 +943,15 @@ class SessionService : Service() {
         }
         gnssClock?.stop()
         gnssClock = null
-        cameraArbiter?.want(null) // release control; must not stop a future manual recording
+        // Keep bounded Stop recovery alive independently of the now-saved files.
+        if (!unconfirmed) cameraArbiter?.want(null)
         closing.close()
         releaseIfIdle()
         lastSavedSession = closing.dir.name
         autoEngine?.breakContinuity()
         renderLog()
         renderAuto()
+        if (unconfirmed) message("Session saved and available to export. CAMERA STOP UNCONFIRMED; camera may still be recording.")
     }
 
     internal fun connectObd(device: BluetoothDevice) {
@@ -797,6 +1046,10 @@ class SessionService : Service() {
     }
 
     internal fun switchCameraToWifi() {
+        if (camera.state.recording || camera.state.captureUncertain || camera.state.busy) {
+            message("Stop the camera before switching transport.")
+            return
+        }
         if (Build.VERSION.SDK_INT < 29) {
             message("WiFi transport needs Android 10 or newer")
             return
@@ -850,19 +1103,25 @@ class SessionService : Service() {
         wifiCallback = null
     }
 
+    internal fun disconnectCamera() {
+        // Validate and release the SDK first. A rejected disconnect must leave
+        // Android's working Wi-Fi route intact so Stop can still reach it.
+        check(!cameraStopUnconfirmed) { "Camera stop is unconfirmed" }
+        camera.disconnect()
+        cameraArbiter?.want(null)
+        releaseWifiJoin()
+    }
+
     private fun cameraChanged(state: CameraState) {
-        cameraArbiter?.onCameraState(state.busy, state.recording)
-        // Auto-upgrade BLE to WiFi: the preview-stream clock feed and fast
-        // commands both need WiFi, and the manual transport button only did
-        // this step anyway.
-        if (!state.connected) wifiAutoRequested = false
-        else if (!state.wifi && !state.busy && !wifiAutoRequested &&
-            Build.VERSION.SDK_INT >= 29) {
-            wifiAutoRequested = true
-            switchCameraToWifi()
-        }
+        cameraArbiter?.onCameraState(state.busy, state.recording, state.controlAvailable)
+        confirmCameraRecovery()
         (session ?: pendingRunClose)?.event("camera", "${state.name} | ${state.status}")
         maybeFinalizeRunLog()
+        maybeEndCameraTest()
+        if (restoreCameraOptionsAfterTest && !state.recording && !state.busy && !state.linkLost) {
+            restoreCameraOptionsAfterTest = false
+            camera.configureTest(null)
+        }
         changed()
     }
 
@@ -882,6 +1141,9 @@ class SessionService : Service() {
         pendingRunClose = null
         session?.close()
         session = null
+        cameraTestLog?.event("test", "Service destroyed; camera state may be unconfirmed")
+        cameraTestLog?.close()
+        cameraTestLog = null
         camera.close()
         phoneCamera?.close()
         releaseWifiJoin()

@@ -41,20 +41,43 @@ data class CameraState(
     /** True when commands travel over the camera's WiFi AP instead of BLE. */
     val wifi: Boolean = false,
     /** The SDK dropped the command channel (or the camera network vanished); commands go nowhere until it is reopened. */
-    val linkLost: Boolean = false
-)
+    val linkLost: Boolean = false,
+    /** A sent Start or lost link has not yet been resolved by capture state or Stop. */
+    val captureUncertain: Boolean = false,
+    val captureError: String? = null
+) {
+    val controlAvailable get() = connected && !linkLost && !captureUncertain
+}
 
 /**
- * Insta360 camera control over BLE only (no camera Wi-Fi) through Insta360 Android SDK 2.1.5.
+ * Insta360 camera control over BLE or optional WiFi through Insta360 Android SDK 2.2.6.
  * Tested with an Ace Pro. All state changes happen on the main thread.
  */
 class InstaCamera(private val app: Application, private val onChanged: (CameraState) -> Unit) {
+    data class TestOptions(val gps: Boolean = false, val preview: Boolean = false,
+                           val clocks: Boolean = false, val polling: Boolean = true)
+    var testOptions: TestOptions? = null
+        private set
+    var traceTiming: TimingSink? = null
+
+    fun configureTest(options: TestOptions?) {
+        check(!state.busy && !state.recording) { "Stop the camera before changing test options" }
+        stopPreviewForSync()
+        testOptions = options
+        event("test options: ${options ?: "production"}")
+    }
+
     /** Receives phone timestamps bracketing each recording SDK call. */
     fun interface TimingSink {
         fun record(action: String, before: PhoneStamp, after: PhoneStamp, failure: Throwable?, detail: String)
     }
 
     var timing: TimingSink? = null
+    private fun recordTiming(action: String, before: PhoneStamp, after: PhoneStamp,
+                             failure: Throwable?, detail: String) {
+        timing?.record(action, before, after, failure, detail)
+        traceTiming?.record(action, before, after, failure, detail)
+    }
     /**
      * Receives each media-clock probe: phone stamps bracketing a
      * `fetchMediaTime` call, the raw camera value, and the phase that
@@ -115,6 +138,9 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private var bleCamera: CameraDevice? = null
     private var captureStatusDevice: CameraDevice? = null
     private var captureStatusListener: CaptureStatusListener? = null
+    @Volatile private var connectionGeneration = 0L
+    @Volatile private var previewGeneration = 0L
+    private var savedCaptures = 0L
     private var disconnectListener: DisconnectListener? = null
     private var wifiNetworkHandle: Long? = null
     private var bleTarget: BleDeviceCore? = null
@@ -129,7 +155,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      * False once a probe returned the unsupported (zero) media clock; stops
      * periodic `fetchMediaTime` traffic during recording — BLE firmware that
      * always answers 0 gets no clock feed anyway, and every read is a command
-     * sent to a camera that is mid-capture. Re-enabled by [syncPhoneClock].
+     * sent to a camera that is mid-capture. Re-enabled on a new connection.
      */
     private var mediaClockSupported = true
 
@@ -137,9 +163,11 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         scope.launch {
             while (isActive) {
                 delay(1500)
-                captureCommands.withLock {
+                // Waiting for a real command's mutex is not a camera failure.
+                if (state.busy) continue
+                try { captureCommands.withLock { withTimeout(12_000) {
                     val device = camera
-                    if (!state.connected || state.busy || device == null) return@withLock
+                    if (!state.connected || state.busy || device == null) return@withTimeout
                     // isWorking() below answers from SDK memory, so a dead command
                     // channel is invisible to it; ask the connection itself.
                     if (!state.linkLost) {
@@ -148,18 +176,21 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                     }
                     if (state.linkLost) {
                         if (System.currentTimeMillis() - lastRelinkMs >= 4_000) reopenLink("automatic")
-                        return@withLock
+                        return@withTimeout
                     }
+                    if (testOptions?.polling == false) return@withTimeout
                     val working = runCatching {
                         timed("poll_isWorking") { withTimeout(5000) { device.capture.isWorking() } }
                     }.getOrNull()
                     if (working == null) {
                         if (runCatching { !device.isConnected() }.getOrDefault(false)) {
-                            release()
-                            update { CameraState(status = "Connection lost") }
+                            onLinkLost("status read failed and connection reports disconnected")
                         }
                     } else if (working != state.recording) {
-                        update { copy(recording = working, status = if (working) "Recording" else "Idle") }
+                        val uncertain = captureUncertainAfterPoll(state.recording, working, state.captureUncertain)
+                        update { copy(recording = working,
+                            captureUncertain = uncertain,
+                            status = if (working) "Recording" else "Camera idle report unconfirmed; send Stop") }
                         // Over WiFi the camera's start acknowledgement lands after
                         // the 750 ms read-back in startRecording, so recording is
                         // detected here instead; the preview clock feed must start
@@ -167,20 +198,24 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                         if (working == true) startPreviewForSync(device) else stopPreviewForSync()
                     }
                     // Feed the GPS track channel while recording (~1.5 s cadence).
-                    if (working == true && gpsProvider != null &&
+                    if (working == true && testOptions?.gps != false && gpsProvider != null &&
                         System.currentTimeMillis() - lastGpsPushMs >= 1400) {
                         lastGpsPushMs = System.currentTimeMillis()
-                        gpsProvider?.invoke()?.let { info ->
-                            runCatching { timed("setGpsInfo") { device.capture.setGpsInfo(info) } }
+                        optionalGps()?.let { info ->
+                            runCatching { withTimeout(1500) { timed("setGpsInfo") { device.capture.setGpsInfo(info) } } }
                         }
                     }
                     // While recording, probe the camera media clock every ~10 s so
                     // the overlay can map video frames onto the phone clock.
-                    if (working == true && mediaClockSupported &&
+                    if (working == true && testOptions?.clocks != false && mediaClockSupported &&
                         System.currentTimeMillis() - lastClockProbeMs >= 10_000) {
                         lastClockProbeMs = System.currentTimeMillis()
                         probeMediaTime(device, "recording")
                     }
+                } } } catch (error: Exception) {
+                    if (!isActive) throw error
+                    event("health poll failed: ${describe(error)}")
+                    if (!state.busy) onLinkLost("health poll timed out or failed: ${describe(error)}")
                 }
             }
         }
@@ -197,7 +232,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             if (mediaTime <= 0L) {
                 diagnostic = null
                 diagnosticAnchor = null
-                if (mediaClockSupported) {
+                if (mediaClockSupported && state.recording) {
                     mediaClockSupported = false
                     event("media clock unsupported (returned $mediaTime); periodic probes disabled")
                 }
@@ -205,7 +240,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 update { copy(clockStatus = "Phone time sent; camera media clock unavailable") }
                 if (!mediaTimeErrorReported) {
                     mediaTimeErrorReported = true
-                    timing?.record("media_time", before, after,
+                    recordTiming("media_time", before, after,
                         IllegalStateException("Camera returned zero; no camera/phone clock mapping established"), "phase=$phase")
                 }
                 return
@@ -228,7 +263,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             if (!mediaTimeErrorReported) {
                 mediaTimeErrorReported = true
                 val stamp = PhoneStamp.now()
-                timing?.record("media_time", stamp, stamp, error, "phase=$phase")
+                recordTiming("media_time", stamp, stamp, error, "phase=$phase")
             }
             if (error is CancellationException && !kotlin.coroutines.coroutineContext.isActive) throw error
         }
@@ -276,6 +311,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
 
     fun synchronizeClock() {
         val device = connectedCamera()
+        check(state.controlAvailable) { "Recover the camera before changing its clock" }
         check(!state.recording) { "Stop recording before setting camera time" }
         task("Sending phone time to camera") {
             check(!device.capture.isWorking()) { "Camera is recording; time was not changed" }
@@ -309,6 +345,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             task("Reconnecting camera over WiFi") { reopenLink("camera WiFi rejoined", throwOnFailure = true) }
             return
         }
+        check(!state.recording && !state.captureUncertain) { "Stop the camera before switching to WiFi" }
         task("Connecting command transport over WiFi") {
             wifiNetworkHandle = networkHandle
             val wifiDevice = CameraDevice.get(ConnectType.WIFI)
@@ -360,7 +397,15 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             update { copy(scanning = false) }
         }
         task("Connecting to ${target.name ?: address} (BLE)") {
-            device.connect(target, true).getOrThrow()
+            try {
+                withTimeout(7000) { device.connect(target, true).getOrThrow() }
+            } catch (error: Exception) {
+                if (!kotlin.coroutines.coroutineContext.isActive) throw error
+                event("BLE connect failed: ${describe(error)}; clearing GATT and retrying once")
+                runCatching { withTimeout(1000) { device.disconnect() } }
+                delay(750)
+                withTimeout(7000) { device.connect(target, true).getOrThrow() }
+            }
             check(device.isConnected()) { "Camera did not confirm the connection" }
             attachCaptureDiagnostics(device)
             val name = device.system.getCameraType().getOrNull()?.toString() ?: target.name ?: "Insta360"
@@ -391,31 +436,33 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                         else if (warmed) "Connected"
                         else "Connected (first record may be slower)")
             }
-            if (!working) syncPhoneClock(device, "connect")
-            else update { copy(clockStatus = "Clock unchanged while camera is recording") }
+            if (!working && testOptions?.clocks != false) syncPhoneClock(device, "connect")
+            else update { copy(clockStatus = if (working) "Clock unchanged while camera is recording" else "Clock sync disabled for test") }
         }
     }
 
     /**
-     * [onStarted] runs on the main thread right after `startCapture` finishes.
+     * [onStarted] runs on the main thread once recording is observed.
      * [afterAttempt] runs once the whole start attempt (including the read-back)
      * finishes and the camera is no longer busy — used for desired-state
      * reconciliation so a queued stop is never issued concurrently.
      */
     fun startRecording(onStarted: () -> Unit = {}, afterAttempt: () -> Unit = {}) {
         connectedCamera()
+        check(!state.captureUncertain) { "Camera capture state is unknown; send Stop before starting again" }
         if (state.recording) {
             onStarted()
             afterAttempt()
             return
         }
         task("Starting video recording", afterAttempt) {
+            update { copy(captureError = null) }
             val device = liveDevice()
             // The SDK's BLE-only connect flag does not synchronize the clock.
             // Refresh while idle, with the run's timing sink installed, before
             // sending the start command. Never rewrite time during a recording.
             // A failed sync only costs frame alignment; it must not cost the video.
-            if (!syncPhoneClock(device, "before_recording")) {
+            if (testOptions?.clocks != false && !syncPhoneClock(device, "before_recording")) {
                 event("Camera time sync failed; starting video anyway (clock sync unverified)")
             }
             val capture = device.capture
@@ -423,23 +470,28 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
                 capture.syncAllParams()
             }
-            try {
-                val gps = gpsProvider?.invoke()
-                timed("startCapture") { capture.startCapture(gps) }
-            } finally {
-                main.post(onStarted)
-            }
+            val gps = optionalGps()
+            update { copy(captureUncertain = true) }
+            timed("startCapture") { capture.startCapture(gps) }
             // The camera takes a moment to enter recording; an immediate
             // read-back reports a stale "idle" and marks a good start failed.
-            delay(750)
-            val working = timed("start_isWorking") { capture.isWorking() }
+            var working = false
+            // Keep Stop queued until the asynchronous Start has a chance to
+            // settle. A single early cached false is not a failed/finished Start.
+            for (attempt in 1..20) {
+                delay(250)
+                state.captureError?.let { error(it) }
+                working = timed("start_isWorking") { capture.isWorking() } || state.recording
+                if (working) break
+            }
             if (working) {
+                onStarted()
                 lastClockProbeMs = System.currentTimeMillis()
                 startPreviewForSync(device)
-                probeMediaTimeBurst(device, "start")
+                if (testOptions?.clocks != false) probeMediaTimeBurst(device, "start")
             }
             update {
-                copy(recording = working,
+                copy(recording = working, captureUncertain = !working,
                     status = if (working) "Recording" else "Start sent; camera not reporting recording yet")
             }
         }
@@ -450,32 +502,43 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         connectedCamera()
         task("Stopping video recording", after) {
             val device = liveDevice()
-            // SDK 2.1.5 decoded raw GPS doubles as protobuf ExtraMetadata before
-            // sending Stop, so a GPS argument threw locally and Stop never reached
-            // the camera (run-001). 2.2.6 builds a proper ExtraMetadata; if the
-            // GPS variant still fails, retry without GPS so Stop always gets sent.
-            // Verify the recording state afterwards before deciding on another Stop.
-            val gps = gpsProvider?.invoke()
+            val wasRecording = state.recording
+            val savedBefore = savedCaptures
+            update { copy(captureUncertain = true) }
+            // Stop must never depend on optional GPS production/serialization.
+            // GPS has already been supplied during capture.
+            var stopSent = false
             try {
-                try {
-                    timed("stopCapture") { device.capture.stopCapture(gps) }
-                } catch (error: Exception) {
-                    if (error is CancellationException || gps == null) throw error
-                    event("stopCapture with GPS failed: ${describe(error)}; retrying without GPS")
-                    timed("stopCapture") { device.capture.stopCapture(null) }
-                }
+                timed("stopCapture") { device.capture.stopCapture(null) }
+                stopSent = true
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 event("stopCapture call failed: ${describe(error)}; checking recording state")
             }
-            delay(1500)
-            val working = timed("stop_isWorking") { device.capture.isWorking() }
-            if (!working) stopPreviewForSync()
+            var working = wasRecording
+            var confirmed = false
+            // A working capture must produce a saved-file callback. For recovery
+            // of an already-idle camera, an acknowledged Stop plus idle suffices.
+            for (attempt in 1..24) {
+                delay(500)
+                working = timed("stop_isWorking") { device.capture.isWorking() }
+                confirmed = stopConfirmed(wasRecording, stopSent, savedCaptures > savedBefore,
+                    working, !state.linkLost && linkAlive(device))
+                if (confirmed && (wasRecording || attempt >= 3)) break
+            }
+            if (confirmed) stopPreviewForSync()
             update {
-                copy(recording = working, status = if (working) "Stop sent; camera still recording" else "Idle")
+                copy(recording = working, captureUncertain = !confirmed,
+                    captureError = if (confirmed) null else captureError,
+                    status = if (confirmed) "Idle; stop confirmed" else "Stop unconfirmed; waiting for saved clip or recovery")
             }
         }
     }
+
+    private fun optionalGps(): GpsInfo? = if (testOptions?.gps == false) null else
+        runCatching { gpsProvider?.invoke() }.onFailure {
+            event("Optional GPS omitted: ${describe(it)}")
+        }.getOrNull()
 
     /**
      * Over WiFi, preview frames each carry the camera's media timestamp — the
@@ -485,9 +548,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private fun startPreviewForSync(device: CameraDevice) {
         android.util.Log.d("CitiusCam",
             "startPreviewForSync called: wifi=${state.wifi} listener=${streamListener != null}")
-        if (streamListener != null || !state.wifi) return
+        if (streamListener != null || !state.wifi || testOptions?.preview == false) return
         android.util.Log.d("CitiusCam", "startPreviewForSync: init")
         runCatching {
+            val generation = connectionGeneration
+            val preview = ++previewGeneration
+            val clockSink = clock
             device.preview.init(app)
             val listener = object : CameraStreamListener {
                 override fun onOpening() { android.util.Log.d("CitiusCam", "preview opening") }
@@ -498,6 +564,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                 }
                 private var logged = 0
                 override fun onStreamDataNotify(streamData: PreviewStreamFrame) {
+                    if (closed || connectionGeneration != generation || previewGeneration != preview || camera !== device) return
                     if (logged < 20 || streamFramesSeen % 300 == 0) {
                         logged++
                         android.util.Log.d("CitiusCam", "frame ts=${streamData.timestamp} " +
@@ -506,7 +573,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
                     if (streamData.timestamp <= 0) return
                     streamFramesSeen++
                     val stamp = PhoneStamp.now()
-                    clock?.invoke(stamp, stamp, streamData.timestamp, "preview_stream")
+                    clockSink?.invoke(stamp, stamp, streamData.timestamp, "preview_stream")
                     if (streamFramesSeen % 60 == 0) {
                         update { copy(clockStatus = "Stream clock feed: $streamFramesSeen frames") }
                     }
@@ -521,11 +588,12 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             streamListener = null
             android.util.Log.e("CitiusCam", "startPreviewForSync FAILED: ${it.message}", it)
             val stamp = PhoneStamp.now()
-            timing?.record("preview_stream", stamp, stamp, it, "phase=start")
+            recordTiming("preview_stream", stamp, stamp, it, "phase=start")
         }
     }
 
     private fun stopPreviewForSync() {
+        previewGeneration++
         val listener = streamListener ?: return
         streamListener = null
         runCatching { camera?.preview?.unregisterCameraStreamListener(listener) }
@@ -533,6 +601,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     }
 
     fun disconnect() {
+        check(!state.captureUncertain) { "Camera capture state is unknown; reconnect and stop it before disconnecting" }
         check(!state.recording) { "Stop the log (camera recording) before disconnecting the camera" }
         check(!state.busy) { "Wait for the current camera command" }
         release()
@@ -562,11 +631,14 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     private fun onLinkLost(reason: String) {
         if (state.linkLost) return
         event("camera link lost: $reason")
-        update { copy(linkLost = true, status = "Camera link lost - reconnecting") }
+        update { copy(linkLost = true, captureUncertain = true, status = "Camera link lost - reconnecting") }
     }
 
     /** The camera's WiFi network disappeared under the SDK connection. */
     fun onWifiNetworkLost() {
+        // An Android Network handle is valid only while that network exists.
+        // Retrying sockets on a lost handle cannot rejoin the camera AP.
+        wifiNetworkHandle = null
         if (state.connected && state.wifi) onLinkLost("camera WiFi network lost")
     }
 
@@ -586,18 +658,24 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             detachCaptureDiagnostics()
             stopPreviewForSync()
             runCatching { camera?.release() }
+            if (wifi == null) {
+                runCatching { bleCamera?.release() }
+                bleCamera = null
+            }
             val device = CameraDevice.get(if (wifi != null) ConnectType.WIFI else ConnectType.BLE)
             camera = device
-            withTimeout(10_000) {
+            timed("reconnect") { withTimeout(10_000) {
                 (if (wifi != null) device.connect(wifi, false) else device.connect(target!!, true)).getOrThrow()
-            }
+            } }
             check(device.isConnected()) { "Camera did not confirm the reconnection" }
             attachCaptureDiagnostics(device)
             val working = runCatching { device.capture.isWorking() }.getOrDefault(false)
             lastRelinkError = null
             badHealthPolls = 0
             event("camera reconnected")
-            update { copy(linkLost = false, recording = working, status = if (working) "Recording" else "Reconnected") }
+            update { copy(linkLost = false, wifi = wifi != null, recording = working,
+                captureUncertain = if (working) false else captureUncertain,
+                status = if (working) "Recording" else "Reconnected") }
             if (working) startPreviewForSync(device)
         } catch (error: Exception) {
             if (error is CancellationException && !kotlin.coroutines.coroutineContext.isActive) throw error
@@ -639,9 +717,31 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     /** Observe the documented SDK callbacks without turning a callback into another command. */
     private fun attachCaptureDiagnostics(device: CameraDevice) {
         detachCaptureDiagnostics()
+        mediaClockSupported = true
+        mediaTimeErrorReported = false
+        val generation = connectionGeneration
         fun note(name: String, mode: FunctionMode, detail: String = "") {
             main.post {
-                if (!closed && camera === device) event("SDK $name mode=$mode $detail".trim())
+                if (!closed && connectionGeneration == generation && camera === device && captureStatusDevice === device) {
+                    event("SDK $name mode=$mode $detail".trim())
+                    // Releasing a dead SDK connection can synthesize an empty
+                    // finish callback. It cannot establish that the camera stopped.
+                    if (!state.linkLost && linkAlive(device)) {
+                        if (name == "capture working") update { copy(recording = true, captureUncertain = false, captureError = null, status = "Recording (SDK callback)") }
+                        if (name == "capture error") {
+                            val reason = detail.lineSequence().firstOrNull().orEmpty()
+                            update { copy(captureUncertain = true, captureError = reason, status = "Camera capture failed: $reason") }
+                        }
+                        if (name == "capture finished" && detail != "files=") {
+                            savedCaptures++
+                            update { copy(recording = false, captureUncertain = false, captureError = null, status = "Idle (SDK callback)") }
+                            stopPreviewForSync()
+                        }
+                        if (name == "capture finished" && detail == "files=") {
+                            update { copy(captureUncertain = true, status = "Camera finish without saved file; send Stop") }
+                        }
+                    }
+                }
             }
         }
         val listener = object : CaptureStatusListener {
@@ -664,7 +764,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         val onDrop = object : DisconnectListener {
             override fun onDisconnect(throwable: Throwable?) {
                 main.post {
-                    if (!closed && camera === device) onLinkLost("SDK disconnect: ${throwable?.message ?: "no reason given"}")
+                    if (!closed && connectionGeneration == generation && camera === device) onLinkLost("SDK disconnect: ${throwable?.message ?: "no reason given"}")
                 }
             }
         }
@@ -673,6 +773,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     }
 
     private fun detachCaptureDiagnostics() {
+        connectionGeneration++
         disconnectListener?.let { listener ->
             runCatching { captureStatusDevice?.unregisterDisconnectListener(listener) }
         }
@@ -704,15 +805,20 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
 
     private fun task(message: String, after: () -> Unit = {}, block: suspend () -> Unit) {
         check(!state.busy) { "A camera command is already in progress" }
+        event("command begin: $message")
         update { copy(busy = true, status = message) }
         scope.launch {
             try {
                 withTimeout(20_000) { captureCommands.withLock { block() } }
             } catch (error: Exception) {
+                event("command failed: $message: ${error.stackTraceToString()}")
                 update { copy(status = "Error: ${describe(error)}") }
             } finally {
-                update { copy(busy = false) }
+                update { copy(busy = false, status = if (status == message) {
+                    if (linkLost) "Camera link lost" else if (recording) "Recording" else "Idle"
+                } else status) }
                 after()
+                event("command settled: $message")
             }
         }
     }
@@ -722,10 +828,10 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         try {
             return call().also {
                 val detail = if (it is Boolean) "recording=$it" else ""
-                timing?.record(action, before, PhoneStamp.now(), null, detail)
+                recordTiming(action, before, PhoneStamp.now(), null, detail)
             }
         } catch (error: Exception) {
-            timing?.record(action, before, PhoneStamp.now(), error, "")
+            recordTiming(action, before, PhoneStamp.now(), error, "")
             throw error
         }
     }
@@ -739,13 +845,11 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
             withTimeout(5000) {
                 device.system.setLocalTime(LocalTime(request.utcSeconds, request.timeZoneSeconds)).getOrThrow()
             }
-            timing?.record("setLocalTime", before, PhoneStamp.now(), null, request.logDetail(phase))
-            mediaTimeErrorReported = false
-            mediaClockSupported = true
+            recordTiming("setLocalTime", before, PhoneStamp.now(), null, request.logDetail(phase))
             update { copy(clockStatus = "Phone time sent (1 s API); frame sync unverified") }
             return true
         } catch (error: Exception) {
-            timing?.record("setLocalTime", before, PhoneStamp.now(), error, request.logDetail(phase))
+            recordTiming("setLocalTime", before, PhoneStamp.now(), error, request.logDetail(phase))
             update { copy(clockStatus = "Phone clock sync failed: ${describe(error)}") }
             if (error is CancellationException && !kotlin.coroutines.coroutineContext.isActive) throw error
             return false

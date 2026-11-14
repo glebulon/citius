@@ -25,6 +25,13 @@
     #editor button { width: 64px; height: 34px; font-size: 16px; }
     .credit { bottom: 0; right: 0; padding: 4px 6px; background: #ffffffe8; }
     .credit a { color: #164e76; }
+    :root { --bg:#0E1116; --surface:#161B22; --inset:#1F2630; --text:#F1F5F9; --outline:#2B3440; --primary:#38BDF8; }
+    html, body { background:var(--bg); }
+    .badge, #editor, .credit { background:var(--surface);color:var(--text);border:1px solid var(--outline);border-radius:12px; }
+    .badge, .controls, .credit, #editor, button { font-family:Arial,sans-serif;font-variant-numeric:tabular-nums; }
+    button { color:var(--text);background:var(--inset);border:1px solid var(--outline);border-radius:10px; }
+    button.follow { background:var(--inset);color:var(--primary); }
+    .credit a { color:var(--primary); }
   </style>
 </head>
 <body>
@@ -50,6 +57,14 @@
     "use strict";
     const canvas = document.getElementById("map");
     const context = canvas.getContext("2d");
+    let cockpitBackground = '#0E1116';
+    window.setCockpitTheme = function(dark) {
+      const tokens = dark ? ['#0E1116','#161B22','#1F2630','#F1F5F9','#2B3440','#38BDF8']
+        : ['#F8FAFC','#FFFFFF','#F1F5F9','#0F172A','#CBD5E1','#0369A1'];
+      ['bg','surface','inset','text','outline','primary'].forEach((name,i) => document.documentElement.style.setProperty('--'+name,tokens[i]));
+      cockpitBackground = tokens[0];
+      scheduleDraw();
+    };
     const tiles = new Map();
     const route = [];
     const pointers = new Map();
@@ -119,7 +134,7 @@
     function draw() {
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
-      context.fillStyle = "#dce5df";
+      context.fillStyle = cockpitBackground;
       context.fillRect(0, 0, width, height);
       context.save();
       context.translate(width / 2, height / 2);
@@ -155,20 +170,20 @@
           const x = pixel.x - left, y = pixel.y - top;
           if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
         });
-        context.strokeStyle = "#0c4b48";
+        context.strokeStyle = "#2B3440";
         context.lineWidth = 5;
         context.lineJoin = "round";
         context.stroke();
-        context.strokeStyle = "#dff5bc";
+        context.strokeStyle = "#38BDF8";
         context.lineWidth = 2;
         context.stroke();
       }
       if (course) {
         const gates = [
-          { target: 1, line: course.start, offset: -course.buffer, color: "#8a9a94", dash: [4, 4] },
-          { target: 1, line: course.start, offset: 0, color: "#1d9e57", dash: [] },
-          { target: 2, line: course.finish, offset: 0, color: "#e35c32", dash: [] },
-          { target: 2, line: course.finish, offset: course.buffer, color: "#8a9a94", dash: [4, 4] }
+          { target: 1, line: course.start, offset: -course.buffer, color: "#94A3B8", dash: [4, 4] },
+          { target: 1, line: course.start, offset: 0, color: "#38BDF8", dash: [] },
+          { target: 2, line: course.finish, offset: 0, color: "#FB923C", dash: [] },
+          { target: 2, line: course.finish, offset: course.buffer, color: "#94A3B8", dash: [4, 4] }
         ];
         for (const g of gates) {
           if (placing && g.target === editingTarget) continue;
@@ -213,7 +228,7 @@
         const x = pixel.x - left, y = pixel.y - top;
         context.beginPath();
         context.arc(x, y, 9, 0, Math.PI * 2);
-        context.fillStyle = "#e35c32";
+        context.fillStyle = "#FB923C";
         context.fill();
         context.lineWidth = 3;
         context.strokeStyle = "white";
@@ -225,8 +240,8 @@
         const pixel = project(staging.lat, staging.lon);
         context.beginPath();
         context.arc(pixel.x - left, pixel.y - top, staging.radius * pixelsPerMeter, 0, Math.PI * 2);
-        context.fillStyle = '#3970d033'; context.fill();
-        context.strokeStyle = '#3970d0'; context.lineWidth = 3; context.stroke();
+        context.fillStyle = '#38BDF833'; context.fill();
+        context.strokeStyle = '#38BDF8'; context.lineWidth = 3; context.stroke();
       }
       context.restore();
       if (placing && stagingSlider) {
@@ -235,9 +250,9 @@
         const sy = canvas.clientHeight / 2 + (editBuffer + editStagingRadius + 2) * pixelsPerMeter;
         context.beginPath();
         context.arc(sx, sy, editStagingRadius * pixelsPerMeter, 0, Math.PI * 2);
-        context.fillStyle = '#3970d033'; context.fill();
-        context.strokeStyle = '#3970d0'; context.lineWidth = 3; context.stroke();
-        context.fillStyle = '#163734'; context.font = "bold 14px Oxanium"; context.textAlign = 'center';
+        context.fillStyle = '#38BDF833'; context.fill();
+        context.strokeStyle = '#38BDF8'; context.lineWidth = 3; context.stroke();
+        context.fillStyle = '#F1F5F9'; context.font = "bold 14px Arial"; context.textAlign = 'center';
         context.fillText('STAGING', sx, sy + 5);
         context.textAlign = 'start';
       }
@@ -246,7 +261,7 @@
         context.beginPath();
         if (editStaging) {
           context.arc(cx, cy, editWidth * pixelsPerMeter, 0, Math.PI * 2);
-          context.fillStyle = '#3970d033'; context.fill();
+          context.fillStyle = '#38BDF833'; context.fill();
         } else {
           const half = editWidth * pixelsPerMeter / 2;
           context.moveTo(cx - half, cy); context.lineTo(cx + half, cy);
@@ -255,10 +270,10 @@
           context.moveTo(cx, cy + 32); context.lineTo(cx, cy - 46);
           context.moveTo(cx - 10, cy - 34); context.lineTo(cx, cy - 46); context.lineTo(cx + 10, cy - 34);
         }
-        context.strokeStyle = editStaging ? '#3970d0' : '#d95c35';
+        context.strokeStyle = editStaging ? '#38BDF8' : '#FB923C';
         context.lineWidth = 3;
         context.stroke();
-        context.fillStyle = '#163734'; context.font = "bold 14px Oxanium"; context.textAlign = 'center';
+        context.fillStyle = '#F1F5F9'; context.font = "bold 14px Arial"; context.textAlign = 'center';
         context.fillText(editStaging ? 'STAGING' : 'DRIVE THIS WAY ↑', cx, cy - 60);
         context.textAlign = 'start';
       }
@@ -350,7 +365,7 @@
 
     function setFollow(enabled) {
       follow = enabled;
-      document.getElementById("follow").style.background = enabled ? "#d95c35" : "#163734";
+      document.getElementById("follow").style.background = enabled ? "#1F2630" : "#161B22";
       if (enabled && position) center = position;
       scheduleDraw();
     }

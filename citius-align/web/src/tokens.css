@@ -1,31 +1,39 @@
-/* Palette and type mirror the Citius Android app (MainActivity.kt):
-   #112523 background, #1C3935 panels, cream/muted text, orange accent. */
+/* Carbon palette from CockpitStyle.kt and telemetry/TelemetryTheme.kt.
+   The app uses Barlow ExtraBold for its wordmark, system sans for UI copy,
+   and monospace/tabular numbers for timing and telemetry. */
 @font-face {
-  font-family: "Oxanium";
-  src: url("./fonts/oxanium_regular.ttf") format("truetype");
-  font-weight: 400;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Oxanium";
-  src: url("./fonts/oxanium_bold.ttf") format("truetype");
-  font-weight: 700;
+  font-family: "Barlow";
+  src: url("./fonts/barlow_extra_bold.ttf") format("truetype");
+  font-weight: 800;
+  font-style: normal;
   font-display: swap;
 }
 :root {
-  --bg: #112523;
-  --panel: #1c3935;
-  --inset: #16302c;
-  --raised: #234540;
-  --edge: #2e514b;
-  --edge-soft: #22403a;
-  --ink: #f7f3e3;
-  --muted: #a8c3b8;
-  --faint: #6f8b81;
-  --accent: #e87045;
-  --accent-hover: #f0825a;
-  --accent-hi: #f2a581;
-  --good: #b7e8a9;
-  --sans: "Oxanium", "Segoe UI", Arial, sans-serif;
+  color-scheme: dark;
+  --bg: #0e1116;
+  --panel: #161b22;
+  --inset: #1f2630;
+  --raised: #252e3a;
+  --edge: #2b3440;
+  --edge-soft: #252e3a;
+  --ink: #f1f5f9;
+  --muted: #94a3b8;
+  --faint: #94a3b8;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-hi: #7dd3fc;
+  --on-accent: #082f49;
+  --accent-soft: #38bdf826;
+  --good: #2dd4bf;
+  --on-good: #042f2e;
+  --good-soft: #2dd4bf24;
+  --good-edge: #2dd4bf4d;
+  --warning: #fb923c;
+  --warning-soft: #fb923c1f;
+  --warning-edge: #fb923c73;
+  --neutral-soft: #94a3b824;
+  --video-bg: #0e1116;
+  --brand: "Barlow", "Roboto", Arial, sans-serif;
+  --sans: "Roboto", "Segoe UI", Arial, sans-serif;
   --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 }

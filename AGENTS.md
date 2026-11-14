@@ -4,7 +4,9 @@
 
 - Build/test from `cmd`: set `JAVA_HOME=C:\Program Files\Android\Android Studio\jbr` and
   `ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk`, then `gradlew.bat :app:testDebugUnitTest :app:assembleDebug`.
-- Single native Kotlin app (`com.citius`), programmatic Views, no Compose. Keep protocol logic
+- Single native Kotlin app (`com.citius`), Compose Material 3 for the recorder dashboard
+  and recorded-session analysis, with themed Views for equipment, dialogs, and map picking.
+  Keep protocol logic
   (NMEA, ELM327 session, PID decoding, session CSV) free of Android/Bluetooth types so it stays
   JVM-testable.
 - Never commit Insta360 Maven credentials; they come from Gradle properties or environment variables.

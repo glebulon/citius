@@ -2,6 +2,7 @@
 import { Encoder, Profile } from '@garmin/fitsdk';
 import { sessionGpxPoints, type ExportContext } from './exports.ts';
 import { sessionObdSamples, obdKey, nativeObdPayload } from './obd.ts';
+import { lapEpochTimings, lapDuration } from './laps.ts';
 
 export function buildFitExport(ctx: ExportContext): { content: Uint8Array; note: string } {
   const points = sessionGpxPoints(ctx.records, ctx.clockMap);
@@ -41,6 +42,8 @@ export function buildFitExport(ctx: ExportContext): { content: Uint8Array; note:
     ['heading_deg', 'degrees'],
     ['sample_utc_ms', 'ms'],
     ['obd_latency_ms', 'ms'],
+    ['citius_lap_start_ms', 'ms'],
+    ['citius_lap_end_ms', 'ms'],
   ];
   const obdFields = new Map<string, number>();
   for (const sample of obd) {
@@ -130,20 +133,26 @@ export function buildFitExport(ctx: ExportContext): { content: Uint8Array; note:
         timestamp: timestamp(point.timeMs),
         timestampMs: ms,
         sampleTimeOffset: [0],
-        ...(point.accelLongitudinalG == null ? {} : { accelX: [Math.round(point.accelLongitudinalG * 1000)], calibratedAccelX: [point.accelLongitudinalG] }),
-        ...(point.accelLateralG == null ? {} : { accelY: [Math.round(point.accelLateralG * 1000)], calibratedAccelY: [point.accelLateralG] }),
+        ...(point.accelLongitudinalG == null ? {} : { calibratedAccelX: [point.accelLongitudinalG] }),
+        ...(point.accelLateralG == null ? {} : { calibratedAccelY: [point.accelLateralG] }),
       });
   }
   encoder.onMesg(Profile.MesgNum.EVENT, { timestamp: end, event: 'timer', eventType: 'stopAll' });
   const summary = { timestamp: end, startTime: start, totalElapsedTime: duration, totalTimerTime: duration };
-  encoder.onMesg(Profile.MesgNum.LAP, { ...summary, messageIndex: 0, event: 'lap', eventType: 'stop' });
+  const laps=lapEpochTimings(ctx.records).filter(lap=>lap.end!=null);
+  for(const lap of laps) encoder.onMesg(Profile.MesgNum.LAP,{
+    timestamp:timestamp(lap.end!),startTime:timestamp(lap.start),
+    totalElapsedTime:lapDuration(lap,1000),totalTimerTime:lapDuration(lap,1000),
+    messageIndex:lap.index-1,event:'lap',eventType:'stop',
+    developerFields:{8:lap.start+shiftMs,9:lap.end!+shiftMs},
+  });
   encoder.onMesg(Profile.MesgNum.SESSION, {
     ...summary,
     messageIndex: 0,
     sport: 'generic',
     subSport: 'generic',
-    firstLapIndex: 0,
-    numLaps: 1,
+    firstLapIndex: laps.length ? laps[0].index-1:0,
+    numLaps: laps.length,
     event: 'session',
     eventType: 'stop',
   });

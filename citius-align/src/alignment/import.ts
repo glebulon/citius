@@ -4,6 +4,7 @@ import { readSessionCsv, sessionRowTimes } from "../data/session.ts";
 import { parseCsvObjects, numeric } from "../core/csv.ts";
 import { add, channel, finish, type Log } from "./model.ts";
 import { readCameraCalibrations } from './cameraClock.ts';
+import { readLapTimings } from '../data/laps.ts';
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
@@ -79,7 +80,8 @@ function csv(name: string, text: string): Log {
     duration: session.spanSeconds,
     channels,
     samples: session.channel("gps.latitude")?.length ?? session.report.accepted,
-    warnings: [...session.report.warnings],
+    warnings: [...session.report.warnings, ...(records.some(row=>numeric(row.lap)!=null) && !readLapTimings(records,rowTimes.times).length ?
+      ["Run labels exist but timing boundaries are absent. Staging is not the timing start; no lap start is inferred."]:[])],
     precision:
       "Monotonic phone time; GNSS fix timestamps retimed when available.",
     embeddedOffset: null,
@@ -87,6 +89,7 @@ function csv(name: string, text: string): Log {
     cameraCalibrations: readCameraCalibrations(records),
     originElapsedNs: session.originElapsedNs,
     events: session.events,
+    laps: readLapTimings(records, rowTimes.times),
   };
 }
 function gpx(name: string, text: string): Log {
@@ -172,7 +175,7 @@ function gpx(name: string, text: string): Log {
   const warnings = ["Editor support for GPX sensor extensions varies."];
   if (rejected)
     warnings.push(`${rejected} invalid or untimed track points were skipped.`);
-  return finish(
+  const result = finish(
     name,
     "GPX",
     raw,
@@ -181,6 +184,12 @@ function gpx(name: string, text: string): Log {
     [],
     breaks,
   );
+  result.laps=array(obj(obj(g.extensions).laps).lap).flatMap(value=>{
+    const lap=obj(value), start=number(lap['@_start_ms']), end=number(lap['@_end_ms']), index=number(lap['@_index']);
+    return start==null || index==null || index<1 || !Number.isInteger(index) || end!=null && end<=start ? []:
+      [{index,start:(start-result.startUtcMs!)/1000,end:end==null?null:(end-result.startUtcMs!)/1000, ...(number(lap['@_duration_s'])==null?{}:{duration:number(lap['@_duration_s'])!})}];
+  });
+  return result;
 }
 function fit(name: string, bytes: Uint8Array): Log {
   const decoder = new Decoder(Stream.fromByteArray(bytes));
@@ -306,7 +315,7 @@ function fit(name: string, bytes: Uint8Array): Log {
     warnings.push(
       `${repeated} GPS readings share a timestamp with another reading. Both are preserved; missing fractions are not invented.`,
     );
-  return finish(
+  const imported = finish(
     name,
     "FIT",
     raw,
@@ -315,6 +324,19 @@ function fit(name: string, bytes: Uint8Array): Log {
     videoTimes,
     breaks,
   );
+  imported.laps=array(messages.lapMesgs).flatMap(value=>{
+    const lap=obj(value), fields=new Map<string,number>();
+    for(const [key,value] of Object.entries(obj(lap.developerFields))) {
+      const desc=descriptions.get(key), n=number(value);
+      if(desc && n!=null) fields.set(desc.name,n);
+    }
+    const start=fields.get('citius_lap_start_ms') ?? date(lap.startTime);
+    const duration=number(lap.totalElapsedTime);
+    const end=fields.get('citius_lap_end_ms') ?? (start!=null && duration!=null ? start+duration*1000:null);
+    return start==null || end==null || end<=start ? []:[{index:(number(lap.messageIndex)??0)+1,
+      start:(start-imported.startUtcMs!)/1000,end:(end-imported.startUtcMs!)/1000, ...(duration==null?{}:{duration})}];
+  });
+  return imported;
 }
 function insgps(name: string, bytes: Uint8Array): Log {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

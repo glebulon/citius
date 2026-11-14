@@ -8,6 +8,7 @@ body {
   background: var(--bg);
   color: var(--ink);
   font-family: var(--sans);
+  font-variant-numeric: tabular-nums;
   font-size: 14px;
   line-height: 1.5;
 }
@@ -62,8 +63,9 @@ button:not(:disabled):active {
   gap: 12px;
   align-items: center;
   text-decoration: none;
+  font-family: var(--brand);
   font-size: 21px;
-  font-weight: 700;
+  font-weight: 800;
   letter-spacing: 0.04em;
 }
 .brand img {
@@ -71,6 +73,7 @@ button:not(:disabled):active {
   height: 32px;
 }
 .brand-light {
+  font-family: var(--sans);
   font-weight: 400;
   margin-left: 7px;
 }
@@ -94,7 +97,7 @@ button:not(:disabled):active {
   flex-shrink: 0;
 }
 .masthead .local-dot {
-  box-shadow: 0 0 0 4px #e8704526;
+  box-shadow: 0 0 0 4px var(--accent-soft);
 }
 main {
   max-width: 1436px;
@@ -159,13 +162,13 @@ h1 > span {
 }
 .step.current b {
   background: var(--accent);
-  color: var(--ink);
+  color: var(--on-accent);
   border-color: var(--accent);
 }
 .step.complete b {
   background: var(--good);
   border-color: var(--good);
-  color: #14261c;
+  color: var(--on-good);
 }
 .workflow i {
   width: 30px;
@@ -236,19 +239,19 @@ h1 > span {
   color: var(--faint);
 }
 .tag.recorded {
-  background: #b7e8a924;
+  background: var(--good-soft);
   color: var(--good);
 }
 .tag.estimate {
-  background: #e8704526;
-  color: var(--accent-hi);
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 .tag.custom {
-  background: #a8c3b824;
+  background: var(--neutral-soft);
   color: var(--muted);
 }
 .video-stage {
-  background: #0b1a18;
+  background: var(--video-bg);
   aspect-ratio: 16/9;
   display: flex;
   align-items: center;
@@ -317,7 +320,7 @@ h1 > span {
 }
 .button-accent {
   background: var(--accent);
-  color: var(--ink);
+  color: var(--on-accent);
 }
 .button-accent:hover {
   background: var(--accent-hover);
@@ -329,11 +332,11 @@ h1 > span {
 }
 .button-outline:not(:disabled):hover {
   background: var(--raised);
-  border-color: #3d655e;
+  border-color: var(--muted);
 }
 .button-dark {
   background: var(--accent);
-  color: var(--ink);
+  color: var(--on-accent);
 }
 .button-dark:not(:disabled):hover {
   background: var(--accent-hover);
@@ -902,9 +905,9 @@ select {
   justify-content: space-between;
   align-items: center;
   padding: 12px 16px;
-  border: 1px solid #e8704573;
-  background: #e870451f;
-  color: var(--accent-hi);
+  border: 1px solid var(--warning-edge);
+  background: var(--warning-soft);
+  color: var(--warning);
   border-radius: 7px;
   font-size: 12px;
   margin-bottom: 18px;
@@ -918,9 +921,9 @@ select {
 .notice {
   padding: 12px 16px;
   margin-bottom: 18px;
-  border: 1px solid #b7e8a94d;
+  border: 1px solid var(--good-edge);
   border-radius: 7px;
-  background: #b7e8a914;
+  background: var(--good-soft);
   font-size: 12px;
   color: var(--good);
 }
@@ -939,8 +942,8 @@ select {
   display: none !important;
 }
 input[aria-invalid="true"] {
-  border-color: var(--accent);
-  background: #e8704514;
+  border-color: var(--warning);
+  background: var(--warning-soft);
 }
 @media (min-width: 1600px) {
   main {

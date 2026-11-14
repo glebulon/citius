@@ -1,3 +1,4 @@
+import { lapAt, lapDuration, lapDurationTag } from "../data/laps.ts";
 import { Encoder, Profile } from "@garmin/fitsdk";
 import {
   recorded,
@@ -43,6 +44,9 @@ export function report(
     warnings: log.warnings,
     videoDuration: settings.videoDuration ?? null,
     csvLayout: format === "csv" ? "RaceRender" : null,
+    lapTiming: (log.laps ?? []).map(lap => ({...lap, startVideoSeconds:lap.start-settings.offset,
+      finishVideoSeconds:lap.end == null ? null:lap.end-settings.offset})),
+    accelerationSigns: "Positive longitudinal = speeding up; negative = braking. Positive lateral = turning right; negative = turning left. These are vehicle motion accelerations, not occupant inertial forces.",
     csvAccelerationFields: format === "csv" ? {
       X: {channel:"accel.longitudinal",meaning:"Forward acceleration / braking",readableAlias:"Acceleration / braking (g)",unit:"g"},
       Y: {channel:"accel.lateral",meaning:"Side-to-side cornering acceleration",readableAlias:"Cornering acceleration (g)",unit:"g"},
@@ -164,11 +168,6 @@ function gpx(log: Log, s: ExportSettings): string {
       );
       if (v != null) lines.push(`<citius:${tag}>${v}</citius:${tag}>`);
     }
-    const lonG = recorded(channels.find(c => c.id === "accel.longitudinal"), t, ordinal),
-      latG = recorded(channels.find(c => c.id === "accel.lateral"), t, ordinal);
-    if (lonG != null || latG != null) {
-      lines.push(`<gpxacc:AccelerationExtension><gpxacc:accel offset="0" x="${lonG ?? 0}" y="${latG ?? 0}" z="1"/></gpxacc:AccelerationExtension>`);
-    }
     const speed = recorded(channels.find(c => c.id === "gps.speed"), t, ordinal),
       heading = recorded(channels.find(c => c.id === "gps.heading"), t, ordinal);
     if (speed != null || heading != null) {
@@ -200,70 +199,53 @@ function gpx(log: Log, s: ExportSettings): string {
     );
     lines.push("</citius:channel>");
   }
-  lines.push("</citius:channels></extensions></gpx>");
+  lines.push("</citius:channels>");
+  const laps=(log.laps ?? []).map(lap=>`<citius:lap index="${lap.index}" start_ms="${epoch(lap.start,s)}"${lap.duration == null ? "":` duration_s="${lap.duration}"`}${lap.end == null ? "":` end_ms="${epoch(lap.end,s)}"`}/>`).join("");
+  if(laps) lines.push(`<citius:laps>${laps}</citius:laps>`);
+  lines.push("</extensions></gpx>");
   return lines.join("\n");
 }
 function csv(log: Log, s: ExportSettings): string {
-  const channels = measured(log, s),
-    rows = sampleRows(channels);
-  const cell = (v: string) =>
-    /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
-  // RaceChrono "format 2" channel names — RaceRender maps these to its gauge
-  // channels by name. *calc = computed channel; *obd = vehicle bus channel.
-  const names: Record<string, string> = {
-    "gps.latitude": "Latitude (deg)",
-    "gps.longitude": "Longitude (deg)",
-    "gps.altitude": "Altitude (m)",
-    "gps.speed": "Speed (m/s)",
-    "gps.heading": "Bearing (deg)",
-    "gps.satellites": "Satellites (sats)",
-    "gps.hdop": "Coordinate precision (DOP)",
-    "accel.lateral": "Lateral acceleration (G) *calc",
-    "accel.longitudinal": "Longitudinal acceleration (G) *calc",
+  const channels = measured(log, s), laps = log.laps ?? [];
+  const rows = sampleRows(channels);
+  const within = (t: number) => s.videoDuration == null || t >= s.offset && t <= s.offset+s.videoDuration;
+  for (const lap of laps) for (const t of [lap.start, lap.end])
+    if (t != null && within(t) && !rows.some(row=>row.t===t)) rows.push({t,ordinal:0});
+  rows.sort((a,b)=>a.t-b.t || a.ordinal-b.ordinal);
+  const fields: Array<{name:string; id:string; factor:number}> = [];
+  const names: Record<string,string> = {
+    "gps.latitude":"Latitude", "gps.longitude":"Longitude", "gps.altitude":"Altitude",
+    "gps.heading":"Heading", "gps.satellites":"Satellites", "gps.hdop":"HDOP",
   };
-  const header = (c: (typeof channels)[number]): string => {
-    if (names[c.id]) return names[c.id];
-    if (c.id.startsWith("obd.")) {
-      const name = c.id.slice(4).replace(/[_.-]+/g, " ");
-      if (["rpm", "engine rpm", "engine speed"].includes(name) && c.unit === "rpm") return "RPM (rpm) *obd";
-      if (["throttle", "throttle position"].includes(name) && c.unit === "%") return "Accelerator position (%) *obd";
-      if (c.unit === "m/s") return "Speed (m/s) *obd";
-      return `${name}${c.unit ? ` (${c.unit})` : ""} *obd`;
-    }
-    return `${c.id}${c.unit ? ` (${c.unit})` : ""}`;
-  };
-  const epochTime = Number.isFinite(s.referenceUtcMs);
-  return (
-    "This file is created using Citius Align.\r\n" +
-    'Format,2,"Format 2 = new format with dynamic columns"\r\n' +
-    `Session title,"${log.name.replace(/"/g, '""')}"\r\n` +
-    "Session type,Lap timing\r\n" +
-    `Track name,"${log.name.replace(/"/g, '""')}"\r\n` +
-    "Driver name,\r\n" +
-    "Export scope,Session start\r\n" +
-    `Created,${new Date().toLocaleDateString("en-GB")},${new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}\r\n` +
-    "\r\n" +
-    "Note,\r\n" +
-    "\r\n" +
-    [
-      ["Time (s)", "Session fragment #", "Lap #", "Trap name", ...channels.map(header)],
-      ...rows.map(({ t, ordinal }) => [
-        epochTime ? (epoch(t, s) / 1000).toFixed(3) : (t - s.offset).toFixed(3),
-        "0",
-        "",
-        "",
-        ...channels.map((c) => {
-          const v = recorded(c, t, ordinal);
-          if (v == null) return "";
-          if (c.id === "accel.longitudinal" || c.id === "accel.lateral")
-            return (v / 9.80665).toFixed(3);
-          return String(v);
-        }),
-      ]),
-    ]
-      .map((row) => row.map(cell).join(","))
-      .join("\r\n") + "\r\n"
-  );
+  for (const c of channels) {
+    if (c.id === "gps.speed") fields.push({name:s.speedUnit === "m/s" ? "Speed (m/s)":"MPH",id:c.id,factor:s.speedUnit === "m/s" ? 1:1/.44704});
+    else if (c.id === "accel.longitudinal") fields.push({name:"X",id:c.id,factor:1/9.80665},{name:"Acceleration / braking (g)",id:c.id,factor:1/9.80665});
+    else if (c.id === "accel.lateral") fields.push({name:"Y",id:c.id,factor:1/9.80665},{name:"Cornering acceleration (g)",id:c.id,factor:1/9.80665});
+    else if (c.id.startsWith("obd.")) {
+      const key=c.id.slice(4), name=["rpm","engine_rpm","engine_speed"].includes(key)&&c.unit==="rpm" ? "RPM" : `${key}${c.unit ? ` (${c.unit})`:""}`;
+      fields.push({name:`${name} *OBD`,id:c.id,factor:1});
+    } else fields.push({name:names[c.id] ?? `${c.id}${c.unit ? ` (${c.unit})`:""}`,id:c.id,factor:1});
+  }
+  const cell=(v:string)=>/[",\r\n]/.test(v) ? `"${v.replace(/"/g,'""')}"`:v;
+  const lines=["# RaceRender Data", "# Citius Align; Time = seconds since video frame 0"];
+  if(laps[0]?.index===1 && rows[0] && laps[0].start>rows[0].t)
+    lines.push(lapDurationTag(0,laps[0].start-rows[0].t));
+  for (const lap of laps) if (lap.end != null) lines.push(lapDurationTag(lap.index,lapDuration(lap)));
+  lines.push(["Time","GPS_Update","OBD_Update",...fields.map(f=>f.name),...(laps.length ? ["Lap","Lap Time"]:[])].map(cell).join(","));
+  const byId=new Map(channels.map(c=>[c.id,c]));
+  for (const {t,ordinal} of rows) {
+    const timing=lapAt(laps,t);
+    // Lap numbers are transitions: 0 is staging/out-lap; finish opens in-lap.
+    const last=laps.findLast(lap=>lap.start<=t+1e-8);
+    const index=last?.end != null && t>=last.end-1e-8 ? last.index+1:timing.index;
+    const row=[(t-s.offset).toFixed(9),
+      channels.some(c=>c.id.startsWith("gps.")&&recorded(c,t,ordinal)!=null)?"1":"0",
+      channels.some(c=>c.id.startsWith("obd.")&&recorded(c,t,ordinal)!=null)?"1":"0",
+      ...fields.map(f=>{const v=recorded(byId.get(f.id),t,ordinal);return v==null?"":String(v*f.factor);}),
+      ...(laps.length ? [String(index),timing.elapsed==null ? "":timing.elapsed.toFixed(6)]:[])];
+    lines.push(row.map(cell).join(","));
+  }
+  return lines.join("\r\n")+"\r\n";
 }
 function fit(log: Log, s: ExportSettings): Uint8Array {
   const channels = measured(log, s);
@@ -322,6 +304,11 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
     enc.addDeveloperField(i, developer, desc);
     write(Profile.MesgNum.FIELD_DESCRIPTION, desc);
   });
+  for (const [i,fieldName] of [[240,"citius_lap_start_ms"],[241,"citius_lap_end_ms"]] as const) {
+    const desc={developerDataIndex:0,fieldDefinitionNumber:i,fitBaseTypeId:0x89,fieldName,units:"ms",nativeMesgNum:Profile.MesgNum.LAP};
+    enc.addDeveloperField(i,developer,desc);
+    write(Profile.MesgNum.FIELD_DESCRIPTION,desc);
+  }
   write(Profile.MesgNum.EVENT, {
     timestamp: stamp(startMs),
     event: "timer",
@@ -392,8 +379,6 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
     if (longitudinal != null || lateral != null)
       write(Profile.MesgNum.ACCELEROMETER_DATA, {
         timestamp: stamp(ms), timestampMs: fraction, sampleTimeOffset: [0],
-        ...(longitudinal == null ? {} : { calibratedAccelX: [longitudinal] }),
-        ...(lateral == null ? {} : { calibratedAccelY: [lateral] }),
         ...(longitudinal == null ? {} : { calibratedAccelX: [longitudinal / 9.80665] }),
         ...(lateral == null ? {} : { calibratedAccelY: [lateral / 9.80665] }),
       });
@@ -409,18 +394,19 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
     totalElapsedTime: (endMs - startMs) / 1000,
     totalTimerTime: (endMs - startMs) / 1000,
   };
-  write(Profile.MesgNum.LAP, {
-    ...summary,
-    messageIndex: 0,
-    event: "lap",
-    eventType: "stop",
+  const laps=(log.laps ?? []).filter(lap=>lap.end!=null);
+  for (const lap of laps) write(Profile.MesgNum.LAP,{
+    timestamp:stamp(epoch(lap.end!,s)), startTime:stamp(epoch(lap.start,s)),
+    totalElapsedTime:lapDuration(lap),totalTimerTime:lapDuration(lap),
+    messageIndex:lap.index-1,event:"lap",eventType:"stop",lapTrigger:"manual",
+    developerFields:{240:epoch(lap.start,s),241:epoch(lap.end!,s)},
   });
   write(Profile.MesgNum.SESSION, {
     ...summary,
     sport: "generic",
     subSport: "generic",
-    firstLapIndex: 0,
-    numLaps: 1,
+    firstLapIndex: laps.length ? laps[0].index-1:0,
+    numLaps: laps.length,
     event: "session",
     eventType: "stop",
   });

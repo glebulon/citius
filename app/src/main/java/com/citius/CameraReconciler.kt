@@ -41,6 +41,7 @@ class CameraReconciler(
 
     private var cameraBusy = false
     private var cameraRecording = false
+    private var cameraAvailable = true
     private var attemptedDesired: Boolean? = null
     private var startRetries = 0
     private var stopRetries = 0
@@ -65,9 +66,10 @@ class CameraReconciler(
     }
 
     /** Report the latest observed camera state (busy flag from the SDK wrapper, recording flag). */
-    fun onCameraState(busy: Boolean, recording: Boolean) {
+    fun onCameraState(busy: Boolean, recording: Boolean, available: Boolean = true) {
         cameraBusy = busy
         cameraRecording = recording
+        cameraAvailable = available
         if (recording) {
             observedRecording = true
             idleConfirmationPending = false
@@ -77,7 +79,8 @@ class CameraReconciler(
     }
 
     /** Explicit user retry after [failed]; not called automatically. */
-    fun retry() {
+    fun retry(): Boolean {
+        if (!failed || inFlight || desired == null) return false
         failed = false
         attemptedDesired = null
         startRetries = 0
@@ -86,6 +89,7 @@ class CameraReconciler(
         idleConfirmationPending = false
         idleGeneration++
         pump()
+        return true
     }
 
     private fun scheduleStartRetry() {
@@ -117,7 +121,7 @@ class CameraReconciler(
     }
 
     /** True once the camera reports the desired state (or no request is pending). */
-    val satisfied get() = desired == null || desired == cameraRecording && !inFlight
+    val satisfied get() = desired == null || cameraAvailable && desired == cameraRecording && !inFlight && !cameraBusy
 
     private fun pump() {
         val want = desired
@@ -125,11 +129,17 @@ class CameraReconciler(
             waitingForCamera = want != null && want != cameraRecording
             return
         }
-        if (want == cameraRecording) {
+        if (want == cameraRecording && cameraAvailable && !cameraBusy) {
             waitingForCamera = false
             attemptedDesired = null
             failed = false
             if (want) observedRecording = true
+            return
+        }
+        if (want && !cameraAvailable) {
+            // An uncertain idle report or missing link cannot authorize another
+            // Start. Stop/reconnection must establish trustworthy state first.
+            waitingForCamera = true
             return
         }
         // One idle reply during a healthy recording must not immediately send
@@ -161,21 +171,29 @@ class CameraReconciler(
         attemptedDesired = want
         inFlight = true
         waitingForCamera = false
+        var settled = false
         val settle: () -> Unit = {
-            inFlight = false
-            failed = want != cameraRecording
-            if (failed && want && desired == true) scheduleStartRetry()
-            if (failed && !want && desired == false) scheduleStopRetry()
-            pump()
+            // An old SDK completion must never release a newer command's flight.
+            if (!settled) {
+                settled = true
+                inFlight = false
+                failed = !cameraAvailable || want != cameraRecording
+                if (failed && want && desired == true) scheduleStartRetry()
+                if (failed && !want && desired == false) scheduleStopRetry()
+                pump()
+            }
         }
         try {
             if (want) issueStart(settle) else issueStop(settle)
         } catch (error: RuntimeException) {
-            inFlight = false
-            failed = true
-            waitingForCamera = false
-            if (want) scheduleStartRetry()
-            else scheduleStopRetry()
+            if (!settled) {
+                settled = true
+                inFlight = false
+                failed = true
+                waitingForCamera = false
+                if (want) scheduleStartRetry()
+                else scheduleStopRetry()
+            }
         }
     }
 }

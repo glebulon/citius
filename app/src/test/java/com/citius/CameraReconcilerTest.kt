@@ -23,6 +23,76 @@ class CameraReconcilerTest {
 
     private fun settleLast() = settles.removeAt(settles.lastIndex)()
 
+    @Test fun unavailableIdleCannotStartUntilTrustedStateReturns() {
+        reconciler.onCameraState(false, false, available = false)
+        reconciler.want(true)
+        assertTrue(issued.isEmpty())
+        assertTrue(reconciler.waitingForCamera)
+        reconciler.onCameraState(false, false, available = true)
+        assertEquals(listOf("start"), issued)
+    }
+
+    @Test fun emptyFinishOrCachedIdleDuringLinkLossCannotRestartCapture() {
+        val timers = ArrayList<() -> Unit>()
+        val r = scheduled(timers)
+        r.want(true)
+        r.onCameraState(false, true)
+        settleLast()
+        r.onCameraState(false, false, available = false)
+        timers.toList().forEach { it() }
+        assertEquals(listOf("start"), issued)
+        r.want(false)
+        assertEquals(listOf("start", "stop"), issued)
+    }
+
+    @Test fun duplicateStartCompletionCannotReleaseQueuedStop() {
+        reconciler.want(true)
+        val oldStart = settles.removeAt(0)
+        camera(false, true)
+        reconciler.want(false)
+        oldStart()
+        assertEquals(listOf("start", "stop"), issued)
+        oldStart()
+        assertTrue(reconciler.inFlight)
+        assertEquals(listOf("start", "stop"), issued)
+        camera(false, false)
+        settleLast()
+        assertTrue(reconciler.satisfied)
+    }
+
+    @Test fun retryDoesNotResetAnActiveCommandOrAnIdleRequest() {
+        assertFalse(reconciler.retry())
+        reconciler.want(true)
+        assertFalse(reconciler.retry())
+        settleLast()
+        assertTrue(reconciler.retry())
+        assertEquals(listOf("start", "start"), issued)
+    }
+
+    @Test fun twoRunsInOneArmedSessionStartAndStopIndependently() {
+        repeat(2) {
+            reconciler.want(true)
+            camera(false, true)
+            settleLast()
+            assertTrue(reconciler.satisfied)
+            reconciler.want(false)
+            camera(false, false)
+            settleLast()
+            assertTrue(reconciler.satisfied)
+            reconciler.want(null)
+        }
+        assertEquals(listOf("start", "stop", "start", "stop"), issued)
+    }
+
+    @Test fun busyIdleIsNotACompletedStop() {
+        camera(true, false)
+        reconciler.want(false)
+        assertFalse(reconciler.satisfied)
+        assertTrue(issued.isEmpty())
+        camera(false, false)
+        assertTrue(reconciler.satisfied)
+    }
+
     @Test
     fun stopDuringPendingStartIsQueuedNotLost() {
         reconciler.want(true)
@@ -189,6 +259,31 @@ class CameraReconcilerTest {
         issueStop = { settled -> issued += "stop"; settles += settled },
         schedule = { _, task -> timers += task }
     )
+
+    @Test
+    fun stopDuringUnconfirmedStartStillIssuesStopAfterStartSettles() {
+        reconciler.want(true)
+        reconciler.onCameraState(true, false, available = false)
+        reconciler.want(false)
+        reconciler.onCameraState(false, false, available = false)
+        settleLast()
+        assertEquals(listOf("start", "stop"), issued)
+        reconciler.onCameraState(false, false, available = true)
+        settleLast()
+        assertTrue(reconciler.satisfied)
+    }
+
+    @Test
+    fun lostLinkCannotSatisfyStopWithCachedIdle() {
+        reconciler.onCameraState(false, false, available = false)
+        reconciler.want(false)
+        assertEquals(listOf("stop"), issued)
+        settleLast()
+        assertTrue(reconciler.failed)
+        assertFalse(reconciler.satisfied)
+        reconciler.onCameraState(false, false, available = true)
+        assertTrue(reconciler.satisfied)
+    }
 
     @Test
     fun satisfiedOnlyWhenCameraMatches() {

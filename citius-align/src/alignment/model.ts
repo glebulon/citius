@@ -9,6 +9,7 @@ export interface Channel {
   breaks: number[];
 }
 export interface Log {
+  laps?: import('../data/laps.ts').LapTiming[];
   name: string;
   format: string;
   startUtcMs: number | null;

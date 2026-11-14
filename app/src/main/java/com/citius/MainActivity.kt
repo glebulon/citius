@@ -42,22 +42,21 @@ import java.io.File
 import java.util.Locale
 import kotlin.concurrent.thread
 
-class MainActivity : Activity() {
-    private val background = Color.rgb(17, 37, 35)
-    private val panel = Color.rgb(28, 57, 53)
-    private val cream = Color.rgb(247, 243, 227)
-    private val muted = Color.rgb(168, 195, 184)
-    private val accent = Color.rgb(232, 112, 69)
-    /** Blue sits on the blue-yellow axis protanopes see reliably; paired with a "+" so color is never the only cue. */
-    private val ACTION_BLUE = Color.rgb(90, 176, 255)
-    private val good = Color.rgb(183, 232, 169)
-    // Protanopia-safe state color: blue reads clearly where a red/green pair would not.
-    private val blue = Color.rgb(96, 165, 250)
-    private val lightReady = Color.rgb(86, 180, 233)
-    private val lightRec = Color.rgb(240, 228, 66)
-    private val lightOff = Color.rgb(127, 143, 138)
+class MainActivity : androidx.activity.ComponentActivity() {
+    private val cockpit by lazy { CockpitStyle(this) }
+    private val background get() = cockpit.background
+    private val panel get() = cockpit.surface
+    private val cream get() = cockpit.text
+    private val muted get() = cockpit.muted
+    private val accent get() = cockpit.slower
+    private val ACTION_BLUE get() = cockpit.primary
+    private val good get() = cockpit.teal
+    private val blue get() = cockpit.primary
+    private val lightReady get() = cockpit.primary
+    private val lightRec get() = cockpit.best
+    private val lightOff get() = cockpit.muted
     private val handler = Handler(Looper.getMainLooper())
-    private val oxanium by lazy { resources.getFont(R.font.oxanium) }
+    private val oxanium by lazy { Typeface.create("sans-serif", Typeface.NORMAL) }
 
     private val camera get() = recorder.camera
     private val phoneCamera get() = recorder.phoneCamera
@@ -190,6 +189,7 @@ class MainActivity : Activity() {
     private var bound = false
     private var visible = false
     private var screenBuilt = false
+    private var restoreSetup = false
     private val connection = object : android.content.ServiceConnection {
         override fun onServiceConnected(name: android.content.ComponentName, binder: android.os.IBinder) {
             recorder = (binder as SessionService.LocalBinder).service
@@ -216,7 +216,16 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        CockpitStyle.prepare(this)
         super.onCreate(savedInstanceState)
+        cockpit.applyWindow(this)
+        restoreSetup = savedInstanceState?.getBoolean("setup_open") == true
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (screenBuilt && setupPage.visibility == View.VISIBLE) showMain()
+                else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
+            }
+        })
         setContentView(TextView(this).apply { text = "Connecting to recorder…" })
         bound = bindService(Intent(this, SessionService::class.java), connection, BIND_AUTO_CREATE)
     }
@@ -225,6 +234,16 @@ class MainActivity : Activity() {
         super.onStart()
         visible = true
         if (::recorder.isInitialized && screenBuilt) attachRecorder()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (CockpitStyle(this).dark != cockpit.dark) recreate()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("setup_open", ::setupPage.isInitialized && setupPage.visibility == View.VISIBLE)
     }
 
     private fun attachRecorder() {
@@ -294,12 +313,18 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(10), dp(16), dp(12))
             fitsSystemWindows = true
         }
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars=insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            view.setPadding(dp(16)+bars.left,dp(8)+bars.top,dp(16)+bars.right,dp(10)+bars.bottom)
+            insets
+        }
         setContentView(root)
         mainPage = buildMainPage()
         root.addView(mainPage)
         setupPage = buildSetupPage()
         setupPage.visibility = View.GONE
         root.addView(setupPage)
+        if (restoreSetup) showSetup()
     }
 
     private fun showSetup() {
@@ -314,127 +339,81 @@ class MainActivity : Activity() {
 
     /** Sessions, tracks and race controls — the page seen while driving. */
     private fun buildMainPage(): LinearLayout {
-        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        // Top 2/3: controls in a scroller. Bottom 1/3: the map. Gate picking
-        // hides the scroller so the map still gets the whole page then.
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        page.addView(ScrollView(this).apply { addView(content) },
-            LinearLayout.LayoutParams(-1, 0, 2f))
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val page=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        // Existing renderer fields remain the bridge to service-owned recording state.
+        sessionButton=actionButton("START SESSION")
+        sessionsButton=actionButton("SESSIONS")
+        stageButton=actionButton("STAGE NOW").apply { visibility=View.GONE }
+        autoStatus=label("",11,muted)
+        autoPanel=panelLayout()
+        autoTitle=label("",12,cream)
+        autoTimer=label("READY",34,cream)
+        autoDelta=label("",20,blue)
+        autoDetail=label("Choose a track to start a session.",11,muted)
+        logStatus=label("",11,muted)
+        gpsChip=label("",11,muted)
+        obdChip=label("",11,muted)
+        cameraLights=label("",11,muted)
+        page.addView(androidx.compose.ui.platform.ComposeView(this).apply {
+            setContent {
+                com.citius.telemetry.RecorderDashboard(
+                    dark=cockpit.dark,
+                    read={
+                        if (!screenBuilt) com.citius.telemetry.RecorderReadout()
+                        else com.citius.telemetry.RecorderReadout(
+                            title=if(autoEngine!=null)autoTitle.text.toString() else if(session!=null)"RECORDING ELAPSED" else "READY TO RECORD",
+                            clock=if(autoEngine!=null)autoTimer.text.toString() else if(session!=null)
+                                formatLapTime(SystemClock.elapsedRealtimeNanos()-sessionStartNanos) else "READY",
+                            delta=autoDelta.text.toString(),
+                            detail=if(autoEngine!=null)autoDetail.text.toString() else autoStatus.text.toString(),
+                            log=logStatus.text.toString(),
+                            speed=lastFix?.takeIf { SystemClock.elapsedRealtimeNanos()-lastFixNanos<2_000_000_000L }
+                                ?.speedKmh?.let { String.format(Locale.US,"%.1f",it/1.609344) } ?: "—",
+                            gpsRate=recorder.lastRate?.timestampHz?.let { String.format(Locale.US,"%.1f",it) } ?: "—",
+                            satellites=recorder.lastQuality?.satellites?.toString() ?: "—",
+                            best=bestLapSeconds?.let { String.format(Locale.US,"%d:%06.3f",it.toInt()/60,it%60) } ?: "—",
+                            gps=if(gpsClient!=null)"GPS · CONNECTED" else "GPS · OFF",
+                            obd=if(obdClient!=null)"OBD · CONNECTED" else "OBD · OFF",
+                            camera="EXT CAM · ${if(recorder.cameraStopUnconfirmed)"STOP UNCONFIRMED" else if(camera.state.linkLost)"LINK LOST" else if(camera.state.captureUncertain)"STATE UNKNOWN" else if(camera.state.recording)"RECORDING" else if(camera.state.connected)"READY" else "OFF"}  /  PHONE · ${if(phoneCamera?.state?.recording==true)"RECORDING" else if(phoneCamEnabled)"READY" else "OFF"}",
+                            active=recorder.active,
+                            stage=if(stageButton.visibility==View.VISIBLE)stageButton.text.toString() else null,
+                            canStage=stageButton.isEnabled,sessions=sessionsButton.text.toString())
+                    },
+                    onTheme={ CockpitStyle.toggle(this@MainActivity) },
+                    onSession={ sessionButtonClicked() },onTracks={ tracksClicked() },
+                    onSessions={ sessionsClicked() },
+                    onAnalyze={ startActivity(SectorAnalysisActivity.intent(this@MainActivity)) },
+                    onSetup={ showSetup() },onStage={ stageNow() },
+                    onResults={ autoSession?.let { showRunResults(it.dir) } ?: sessionsClicked() })
+            }
+        },LinearLayout.LayoutParams(-1,0,1.35f))
+        mapPickRow=LinearLayout(this).apply {
+            orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+            background=rounded(panel);visibility=View.GONE
         }
-        content.addView(header, rowHeight(50))
-        header.addView(label("Citius", 28, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
-        sessionButton = actionButton("START SESSION").apply {
-            textSize = 16f
-            setOnClickListener { sessionButtonClicked() }
-        }
-        content.addView(sessionButton, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(4) })
-        val navRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        content.addView(navRow, LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(8) })
-        navRow.addView(actionButton("TRACKS").apply {
-            background = rounded(panel)
-            setOnClickListener { tracksClicked() }
-        }, LinearLayout.LayoutParams(0, -1, 1f).apply { rightMargin = dp(6) })
-        sessionsButton = actionButton("SESSIONS").apply {
-            background = rounded(panel)
-            setOnClickListener { sessionsClicked() }
-        }
-        navRow.addView(sessionsButton, LinearLayout.LayoutParams(0, -1, 1f).apply { rightMargin = dp(6) })
-        navRow.addView(actionButton("ANALYZE").apply {
-            background = rounded(panel)
-            setOnClickListener { startActivity(SectorAnalysisActivity.intent(this@MainActivity)) }
-        }, LinearLayout.LayoutParams(0, -1, 1f))
-        logStatus = label("", 11, muted)
-        content.addView(logStatus, rowHeight(24))
-
-        val autoRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        content.addView(autoRow, rowHeight(36))
-        autoStatus = label("No session — tap START SESSION to pick a track", 11, muted)
-        autoStatus.setOnClickListener {
-            autoSession?.let { showRunResults(it.dir) }
-        }
-        autoRow.addView(autoStatus, LinearLayout.LayoutParams(0, -1, 1f))
-        stageButton = actionButton("STAGE NOW").apply {
-            visibility = View.GONE
-            setOnClickListener { stageNow() }
-        }
-        autoRow.addView(stageButton, LinearLayout.LayoutParams(dp(100), dp(30)))
-
-        // Session status window: session identity, the big READY/STAGED/run
-        // clock, and a guidance/warning line. Visible only while armed.
-        autoPanel = panelLayout()
-        autoPanel.visibility = View.GONE
-        content.addView(autoPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        autoTitle = label("", 12, accent, true)
-        autoTimer = label("READY", 34, blue, true)
-        autoDelta = label("", 20, muted, true)
-        autoDetail = label("", 11, muted)
-        autoPanel.addView(autoTitle, rowHeight(24))
-        autoPanel.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            addView(autoTimer, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(autoDelta, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(4) })
-        }, LinearLayout.LayoutParams(-1, dp(56)))
-        autoPanel.addView(autoDetail, rowHeight(22))
-
-        // Three status indicators: GPS, OBD, and the camera with EXT (external) and INT (phone) lights. Tap opens setup.
-        val statusRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun statusChip() = label("", 11, muted).apply {
-            background = rounded(panel)
-            setPadding(dp(8), 0, dp(8), 0)
-            setOnClickListener { showSetup() }
-        }
-        gpsChip = statusChip()
-        obdChip = statusChip()
-        cameraLights = statusChip()
-        statusRow.addView(gpsChip, LinearLayout.LayoutParams(0, -1, 1f).apply { rightMargin = dp(4) })
-        statusRow.addView(obdChip, LinearLayout.LayoutParams(0, -1, 1f).apply { rightMargin = dp(4) })
-        statusRow.addView(cameraLights, LinearLayout.LayoutParams(0, -1, 1.5f))
-        content.addView(statusRow, LinearLayout.LayoutParams(-1, dp(30)))
-
-        // Direct child of the page (not the scroller) so it stays visible when
-        // gate picking collapses the scroller and the map takes over.
-        mapPickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(panel)
-            visibility = View.GONE
-        }
-        page.addView(mapPickRow, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
-        mapPickLabel = label("", 12, cream)
-        mapPickRow.addView(mapPickLabel, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(10) })
-        val useCenter = actionButton("SAVE")
-        useCenter.setOnClickListener { useMapCenter() }
-        mapPickRow.addView(useCenter, LinearLayout.LayoutParams(dp(100), dp(30)).apply { rightMargin = dp(6) })
-        val cancelPick = actionButton("CANCEL").apply { background = rounded(panel) }
-        cancelPick.setOnClickListener { cancelMapPick() }
-        mapPickRow.addView(cancelPick, LinearLayout.LayoutParams(dp(76), dp(30)).apply { rightMargin = dp(8) })
-
-        map = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = false
-            settings.userAgentString = "${settings.userAgentString} Citius/0.1"
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    mapReady = true
+        page.addView(mapPickRow,LinearLayout.LayoutParams(-1,dp(48)))
+        mapPickLabel=label("",11,cream)
+        mapPickRow.addView(mapPickLabel,LinearLayout.LayoutParams(0,-1,1f))
+        mapPickRow.addView(actionButton("SAVE").apply { setOnClickListener { useMapCenter() } },LinearLayout.LayoutParams(dp(65),dp(42)))
+        mapPickRow.addView(actionButton("CANCEL").apply { setOnClickListener { cancelMapPick() } },LinearLayout.LayoutParams(dp(76),dp(42)))
+        page.addView(label("GPS TRACK · LIVE POSITION",11,muted,true),rowHeight(30))
+        map=WebView(this).apply {
+            settings.javaScriptEnabled=true
+            settings.domStorageEnabled=false
+            settings.userAgentString="${settings.userAgentString} Citius/0.1"
+            background=rounded(panel);clipToOutline=true
+            webViewClient=object : WebViewClient() {
+                override fun onPageFinished(view:WebView?,url:String?) {
+                    mapReady=true
+                    map.evaluateJavascript("setCockpitTheme(${cockpit.dark})",null)
                     lastFix?.let(::showOnMap)
-                    if (mapPickTarget != 0) configureMapPick()
-                    if (autoEngine != null) updateMapCourse() else previewDraftCourse()
+                    if(mapPickTarget!=0)configureMapPick()
+                    if(autoEngine!=null)updateMapCourse() else previewDraftCourse()
                 }
             }
             loadUrl("file:///android_asset/map.html")
         }
-        page.addView(map, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
-        page.addView(actionButton("SETUP").apply {
-            background = rounded(panel)
-            setOnClickListener { showSetup() }
-        }, LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(8) })
+        page.addView(map,LinearLayout.LayoutParams(-1,0,1f))
         return page
     }
 
@@ -446,7 +425,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         page.addView(header, rowHeight(50))
-        header.addView(label("Setup", 24, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
+        header.addView(label("Equipment setup", 22, cream, true), LinearLayout.LayoutParams(0, -1, 1f))
         header.addView(actionButton("DONE").apply { setOnClickListener { showMain() } },
             LinearLayout.LayoutParams(dp(90), dp(42)))
 
@@ -486,15 +465,15 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        cameraRow.addView(cameraStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        cameraPanel.addView(cameraStatus, rowHeight(28))
         cameraButton = actionButton("CONNECT CAMERA")
         cameraButton.setOnClickListener { cameraClicked() }
-        cameraRow.addView(cameraButton, LinearLayout.LayoutParams(dp(150), dp(32)).apply {
+        cameraRow.addView(cameraButton, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
             rightMargin = dp(6)
         })
         cameraRow.addView(actionButton("DIAG").apply { setOnClickListener { showCameraDiagnostics() } },
-            LinearLayout.LayoutParams(dp(64), dp(32)))
-        cameraPanel.addView(cameraRow, rowHeight(40))
+            LinearLayout.LayoutParams(dp(64), dp(42)))
+        cameraPanel.addView(cameraRow, rowHeight(48))
 
         // Phone's built-in camera — records <stem>.mp4 next to each log
         val phonePanel = panelLayout()
@@ -626,10 +605,15 @@ class MainActivity : Activity() {
             } ?: "Not logging. START SESSION records VIRB .fit + .csv with camera start/stop."
             logStatus.setTextColor(muted)
         }
+        if (recorder.cameraStopUnconfirmed) {
+            logStatus.append("  |  CAMERA STOP UNCONFIRMED — logs saved; reconnect or stop the camera physically")
+            logStatus.setTextColor(accent)
+        }
     }
 
     private fun sessionsClicked() {
-        val active = session?.dir ?: autoSession?.dir ?: pendingRunClose?.dir
+        // An armed session can expose its closed runs between recordings.
+        val active = session?.dir ?: pendingRunClose?.dir
         val sessions = SessionStore.list(LogFileProvider.sessionsRoot(this))
             .filter { it.dir != active }
         if (sessions.isEmpty()) {
@@ -705,6 +689,10 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete(dirs: List<File>, onCancel: () -> Unit = {}, onDeleted: () -> Unit = {}) {
+        if (dirs.any { it == session?.dir || it == autoSession?.dir || it == pendingRunClose?.dir }) {
+            message("End the session before deleting it.")
+            return
+        }
         val names = dirs.take(10).joinToString("\n") { it.name } +
             if (dirs.size > 10) "\n…and ${dirs.size - 10} more" else ""
         AlertDialog.Builder(this)
@@ -727,6 +715,10 @@ class MainActivity : Activity() {
     }
 
     private fun showExportOptions(dir: File, allSessions: List<File>) {
+        if (dir == session?.dir || dir == pendingRunClose?.dir) {
+            message("Wait for the current run to finish saving before exporting it.")
+            return
+        }
         val csv = File(dir, "${dir.name}.csv")
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         val info = SessionStore.info(dir)
@@ -782,12 +774,13 @@ class MainActivity : Activity() {
             val input = EditText(this).apply {
                 hint = "Session name"
                 setText(info.title ?: "")
-                setTextColor(Color.BLACK); setBackgroundColor(Color.WHITE); setPadding(24, 12, 24, 12)
+                setTextColor(cream); setBackgroundColor(panel); setPadding(24, 12, 24, 12)
             }
             AlertDialog.Builder(this)
                 .setTitle("Rename ${dir.name}")
                 .setView(input)
                 .setPositiveButton("SAVE") { _, _ ->
+                    if (dir == autoSession?.dir) { message("End the session before renaming it."); return@setPositiveButton }
                     val file = if (info.isAutocross) File(dir, AutocrossSession.COURSE_FILE)
                         else info.csv?.let { File(dir, it.nameWithoutExtension + ".txt") }
                     if (file == null) { message("No metadata file to name."); return@setPositiveButton }
@@ -1072,14 +1065,14 @@ class MainActivity : Activity() {
         val trackItems = tracks.map { t ->
             val label = SpannableStringBuilder(t.name)
             label.setSpan(StyleSpan(Typeface.BOLD), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            label.setSpan(ForegroundColorSpan(Color.WHITE), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            label.setSpan(ForegroundColorSpan(cream), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             label.setSpan(RelativeSizeSpan(1.1f), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             fix?.let {
                 val from = label.length
                 label.append(String.format(Locale.US, "\n%.1f km to start",
                     SectorAnalysis.meters(GeoPoint(it.latitude, it.longitude),
                         t.course.start.center) / 1000))
-                label.setSpan(ForegroundColorSpan(Color.LTGRAY), from, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                label.setSpan(ForegroundColorSpan(muted), from, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 label.setSpan(RelativeSizeSpan(0.8f), from, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             label as CharSequence
@@ -1487,8 +1480,8 @@ class MainActivity : Activity() {
     private fun promptSaveTrack(course: Course) {
         val input = EditText(this).apply {
             hint = "Track name (e.g. Devens Lot)"
-            setTextColor(Color.BLACK)
-            setBackgroundColor(Color.WHITE)
+            setTextColor(cream)
+            setBackgroundColor(panel)
             setPadding(24, 12, 24, 12)
         }
         AlertDialog.Builder(this)
@@ -1517,15 +1510,6 @@ class MainActivity : Activity() {
     private fun arbiter(): CameraReconciler = recorder.arbiter()
 
     private fun stageNow() = recorder.stageNow()
-
-    /** Moves [log] to pending-close and stops the camera; closes once fully settled. */
-
-    /**
-     * Closes the pending log once the camera has fully settled — no in-flight
-     * command, not recording, not busy — then releases camera control and
-     * rearms the engine. A failed stop leaves [pendingRunClose] in place so
-     * the next run cannot arm on a still-recording camera.
-     */
 
     private var renderedServiceCourse: Course? = null
 
@@ -1611,7 +1595,8 @@ class MainActivity : Activity() {
     private fun renderAuto() {
         val engine = autoEngine
         stageButton.visibility = if (engine != null) View.VISIBLE else View.GONE
-        stageButton.isEnabled = engine?.state == AutocrossTiming.State.ARMED && pendingRunClose == null
+        stageButton.isEnabled = engine?.state == AutocrossTiming.State.ARMED && pendingRunClose == null &&
+            !recorder.cameraStopUnconfirmed && !camera.state.captureUncertain && !camera.state.linkLost
         autoPanel.visibility = if (engine != null) View.VISIBLE else View.GONE
         if (engine == null) {
             autoStatus.text = lastAutoResult ?: "No session — START SESSION to pick a track"
@@ -1627,6 +1612,7 @@ class MainActivity : Activity() {
         autoStatus.setTextColor(muted)
         val state = engine.state
         val phase = when {
+            recorder.cameraStopUnconfirmed -> "Session armed — next run waits for camera recovery; saved runs can be exported"
             pendingRunClose != null -> "Finalizing — the next run arms when the camera settles"
             state == AutocrossTiming.State.ARMED ->
                 if (lapping) "Cross Start/Finish to start lap 1 — or tap START STINT to open recording"
@@ -1705,6 +1691,7 @@ class MainActivity : Activity() {
         diagnosticCheckButton = action("CHECK CLOCK NOW") { camera.checkClock() }
         diagnosticSetButton = action("SET CAMERA TO PHONE TIME") { camera.synchronizeClock() }
         diagnosticWifiButton = action("USE WIFI TRANSPORT") { switchCameraToWifi() }
+        action("RECORDING TEST UTILITY") { startActivity(Intent(this, CameraTestActivity::class.java)) }
         if (cameraArbiter?.failed == true) action("RETRY CAMERA COMMAND") { cameraArbiter?.retry() }
         cameraDiagnosticsDialog = AlertDialog.Builder(this)
             .setTitle("Camera time diagnostics")
@@ -1732,7 +1719,7 @@ class MainActivity : Activity() {
         val state = camera.state
         diagnosticCheckButton?.isEnabled = state.connected && !state.busy
         diagnosticSetButton?.isEnabled = state.connected && !state.busy && !state.recording && session == null && pendingRunClose == null
-        diagnosticWifiButton?.isEnabled = state.connected && !state.busy && !state.wifi
+        diagnosticWifiButton?.isEnabled = state.connected && !state.busy && !state.wifi && !state.recording && !state.captureUncertain
         val value = camera.diagnostic
         target.text = buildString {
             append("Camera: ${if (state.connected) "${state.name} (${if (state.wifi) "WiFi" else "BLE"})" else "not connected"}")
@@ -1771,8 +1758,7 @@ class MainActivity : Activity() {
         val state = camera.state
         when {
             state.connected -> {
-                releaseWifiJoin()
-                runCommand { camera.disconnect() }
+                runCommand { recorder.disconnectCamera() }
             }
             state.scanning || state.busy -> Unit
             else -> withPermissions(scanPermissions()) {
@@ -1912,7 +1898,7 @@ class MainActivity : Activity() {
         requestPermissions(prompt.toTypedArray(), PERMISSION_REQUEST)
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (code == NOTIFICATION_REQUEST) {
             val action = pendingNotificationAction
@@ -1961,22 +1947,23 @@ class MainActivity : Activity() {
             textSize = sp.toFloat()
             setTextColor(color)
             gravity = Gravity.CENTER_VERTICAL
-            typeface = Typeface.create(oxanium,
-                if (heading) Typeface.BOLD else Typeface.NORMAL)
+            CockpitStyle.typography(this, heading, text.any { it.isDigit() })
         }
 
     private fun actionButton(text: String) = Button(this).apply {
         this.text = text
         textSize = 11f
         setTextColor(cream)
-        background = rounded(accent)
+        CockpitStyle.typography(this, true)
+        background = rounded(panel)
         isAllCaps = false
         setPadding(dp(4), 0, dp(4), 0)
     }
 
     private fun rounded(color: Int) = GradientDrawable().apply {
         setColor(color)
-        cornerRadius = dp(8).toFloat()
+        cornerRadius = dp(14).toFloat()
+        setStroke(dp(1), cockpit.outline)
     }
 
     private fun rowHeight(height: Int) = LinearLayout.LayoutParams(-1, dp(height))

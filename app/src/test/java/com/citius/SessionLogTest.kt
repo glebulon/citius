@@ -10,6 +10,22 @@ import org.junit.rules.TemporaryFolder
 class SessionLogTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun timingBoundariesTravelWithTheUnifiedCsv() {
+        val log = SessionLog.start(tmp.root, emptyMap(), PhoneStamp(1000, 1_000_000_000))
+        log.lapTiming("start", 1, 77576.843505, 2_000_000_000)
+        log.lapTiming("finish", 1, 77743.566440, 3_000_000_000, 166.722935)
+        log.close()
+        val rows = mutableListOf<List<String>>()
+        Csv.forEachRecord(log.csvFile.reader()) { rows += it }
+        val header = rows.first()
+        assertEquals(3, rows.size)
+        assertEquals("lap", rows[1][header.indexOf("source")])
+        assertEquals("213256.843505", rows[1][header.indexOf("gps_utc")])
+        assertEquals("1", rows[1][header.indexOf("lap")])
+        assertTrue(rows[2][header.indexOf("detail")].contains("166.722935"))
+        assertEquals(header.size, rows[2].size)
+    }
+
     @Test fun cameraFailuresPreserveExceptionTypeCauseAndStack() {
         val log = SessionLog.start(tmp.root, emptyMap(), PhoneStamp(1000, 1000000000))
         val failure = IllegalStateException("stop failed", java.net.ProtocolException("Unexpected end group"))

@@ -5,6 +5,13 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class GpsAccelTest {
+    @Test fun brakingAndLeftTurnsAreNegativeIncludingNorthWrap() {
+        val tracker = GpsAccelTracker()
+        tracker.update(fix(39.6, 1.0, "123519.10", 1_000_000_000L))
+        val accel = tracker.update(fix(36.0, 359.0, "123519.20", 1_100_000_000L))
+        assertEquals(-10.0, accel.longitudinalMps2!!, 1e-9)
+        assertEquals(-10.0 * Math.toRadians(2.0) / 0.1, accel.lateralMps2!!, 1e-9)
+    }
     private fun fix(speedKmh: Double?, courseDeg: Double?, utc: String, nanos: Long) =
         GpsFix(42.5, -71.25, speedKmh, utc, nanos, courseDeg)
 

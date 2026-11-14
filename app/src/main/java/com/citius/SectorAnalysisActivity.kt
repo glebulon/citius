@@ -1,6 +1,8 @@
 package com.citius
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.*
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
@@ -40,25 +42,29 @@ import kotlin.concurrent.thread
  * screen): nothing pops up on its own while driving, and a freshly closed run
  * appears once its log files are finalized and a refresh is requested.
  */
-class SectorAnalysisActivity : Activity() {
-    private val background = Color.rgb(17, 37, 35)
-    private val panel = Color.rgb(28, 57, 53)
-    private val cream = Color.rgb(247, 243, 227)
-    private val muted = Color.rgb(168, 195, 184)
-    private val accent = Color.rgb(232, 112, 69)
-    private val good = Color.rgb(183, 232, 169)
-    private val oxanium by lazy { resources.getFont(R.font.oxanium) }
+class SectorAnalysisActivity : ComponentActivity() {
+    private val cockpit by lazy { CockpitStyle(this) }
+    private val background get()=cockpit.background
+    private val panel get()=cockpit.surface
+    private val cream get()=cockpit.text
+    private val muted get()=cockpit.muted
+    private val accent get()=cockpit.slower
+    private val good get()=cockpit.best
+    private val oxanium by lazy { Typeface.create("sans-serif",Typeface.NORMAL) }
+    private var uiStatus by mutableStateOf("")
+    private var uiNotes by mutableStateOf("")
+    private var uiWarnings by mutableStateOf("")
 
     private val importRoot get() = File(filesDir, "analysis")
     private var sessionDir: File? = null
     private var sessionError: String? = null
     private var importDir: File? = null
     private var generation = 0
-    private var busy = false
-    private var lastReport: SectorReport? = null
-    private var lastLaps: List<TelemetryLap> = emptyList()
+    private var busy by mutableStateOf(false)
+    private var lastReport by mutableStateOf<SectorReport?>(null)
+    private var lastLaps by mutableStateOf<List<TelemetryLap>>(emptyList())
     private var preferredRefId: String? = null
-    private var mode = Mode.SECTORS
+    private var mode by mutableStateOf(Mode.SECTORS)
 
     private enum class Mode(val label: String) {
         SECTORS("sectors"), SUMMARY("summary"), SPLITS("splits"), CHANNELS("channels");
@@ -80,8 +86,11 @@ class SectorAnalysisActivity : Activity() {
     private val gone get() = isFinishing || isDestroyed
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        CockpitStyle.prepare(this)
         super.onCreate(savedInstanceState)
+        cockpit.applyWindow(this)
         buildScreen()
+        preferredRefId = savedInstanceState?.getString("reference_lap")
         val name = intent.getStringExtra(EXTRA_SESSION_NAME)
             ?: savedInstanceState?.getString(STATE_SESSION_NAME)
         if (name != null) {
@@ -100,80 +109,32 @@ class SectorAnalysisActivity : Activity() {
     }
 
     private fun buildScreen() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(this@SectorAnalysisActivity.background)
-            setPadding(dp(16), dp(10), dp(16), dp(12))
-            fitsSystemWindows = true
+        // Preserve the existing data/import/export and detailed comparison renderers.
+        summary=TextView(this)
+        notes=TextView(this);warnings=TextView(this);status=TextView(this)
+        addButton=Button(this);clearButton=Button(this);refreshButton=Button(this);sessionsButton=Button(this)
+        tableBox=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        mapView=TrackMapView(this)
+        setContent {
+            com.citius.telemetry.RecordedTelemetryScreen(
+                dark=cockpit.dark,laps=lastLaps,report=lastReport,busy=busy,status=uiStatus,
+                notes=uiNotes,warnings=uiWarnings,mode=mode.name,table=tableBox,
+                onBack={ finish() },onTheme={ CockpitStyle.toggle(this) },
+                onSessions={ showRecordedSessions() },onImport={ pickFiles() },
+                onClear={ if(sessionDir==null && sessionError==null) confirmClear() },onRefresh={ refresh() },
+                onReference={ pickReferenceLap() },
+                onMode={ mode=mode.next;renderResults() },
+                onSector={ sector ->
+                    lastReport?.let { report -> showSectorDetail(sector,report.laps,report.bests.firstOrNull { it.sectorIndex==sector.index }) }
+                })
         }
-        setContentView(root)
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        root.addView(header, rowHeight(46))
-        header.addView(label("Sector analysis", 24, cream, true),
-            LinearLayout.LayoutParams(0, -1, 1f))
-        val closeButton = actionButton("CLOSE").apply { background = rounded(panel) }
-        closeButton.setOnClickListener { finish() }
-        header.addView(closeButton, LinearLayout.LayoutParams(dp(80), dp(36)))
-
-        status = label("", 11, muted)
-        root.addView(status, rowHeight(24))
-        summary = label("", 12, cream)
-        summary.setLineSpacing(0f, 1.1f)
-        root.addView(summary, LinearLayout.LayoutParams(-1, -2))
-
-        sessionsButton = actionButton("RECORDED SESSIONS").apply {
-            background = rounded(panel)
-            setOnClickListener { showRecordedSessions() }
-        }
-        root.addView(sessionsButton, LinearLayout.LayoutParams(-1, dp(36)))
-
-        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        root.addView(buttons, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
-        addButton = actionButton("ADD FILES")
-        addButton.setOnClickListener { pickFiles() }
-        clearButton = actionButton("CLEAR").apply { background = rounded(panel) }
-        clearButton.setOnClickListener { confirmClear() }
-        refreshButton = actionButton("REFRESH").apply { background = rounded(panel) }
-        refreshButton.setOnClickListener { refresh() }
-        buttons.addView(addButton, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(6) })
-        buttons.addView(clearButton, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(6) })
-        buttons.addView(refreshButton, LinearLayout.LayoutParams(0, dp(32), 1f))
-
-        val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        root.addView(tools, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(4) })
-        val modeButton = actionButton("VIEW: $mode").apply { background = rounded(panel) }
-        modeButton.setOnClickListener { mode = mode.next; modeButton.text = "VIEW: $mode"; renderResults() }
-        val refButton = actionButton("REFERENCE LAP").apply { background = rounded(panel) }
-        refButton.setOnClickListener { pickReferenceLap() }
-        tools.addView(modeButton, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(6) })
-        tools.addView(refButton, LinearLayout.LayoutParams(0, dp(32), 1f))
-
-        notes = label("", 10, muted)
-        root.addView(notes, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-
-        mapView = TrackMapView(this).apply { background = rounded(panel) }
-        root.addView(mapView, LinearLayout.LayoutParams(-1, dp(200)).apply { topMargin = dp(6) })
-
-        tableBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        // Vertical scroll for many sectors inside horizontal scroll for many laps.
-        val horizontal = HorizontalScrollView(this).apply { addView(tableBox) }
-        val vertical = ScrollView(this).apply { addView(horizontal) }
-        root.addView(vertical, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(6) })
-
-        warnings = label("", 10, accent)
-        root.addView(ScrollView(this).apply { addView(warnings) },
-            LinearLayout.LayoutParams(-1, dp(72)).apply { topMargin = dp(4) })
     }
 
     private fun updateButtons() {
         val sessionMode = sessionDir != null || sessionError != null
         addButton.text = if (sessionMode) "IMPORT CSV" else "ADD FILES"
         clearButton.visibility = if (sessionMode) View.GONE else View.VISIBLE
-        notes.text = if (sessionMode && sessionDir?.let { !SessionStore.info(it).isAutocross } == true) {
+        uiNotes = if (sessionMode && sessionDir?.let { !SessionStore.info(it).isAutocross } == true) {
             "Recorded session: ${sessionDir?.name}. The full GPS recording is analyzed as one " +
                 "segment; it has no timed lap boundaries. Times describe recording coverage."
         } else if (sessionMode) {
@@ -194,7 +155,7 @@ class SectorAnalysisActivity : Activity() {
         }
     }
 
-    private fun setBusy(value: Boolean) {
+    private fun updateBusy(value: Boolean) {
         busy = value
         addButton.isEnabled = !value
         clearButton.isEnabled = !value
@@ -259,8 +220,8 @@ class SectorAnalysisActivity : Activity() {
         data.clipData?.let { clip -> for (i in 0 until clip.itemCount) uris += clip.getItemAt(i).uri }
         if (uris.isEmpty()) data.data?.let(uris::add)
         if (uris.isEmpty()) return
-        status.text = "Importing ${uris.size} file${if (uris.size == 1) "" else "s"}..."
-        setBusy(true)
+        uiStatus = "Importing ${uris.size} file${if (uris.size == 1) "" else "s"}..."
+        updateBusy(true)
         val gen = ++generation
         thread(name = "sector-import") {
             // Resolve display names on the background thread; labels only.
@@ -275,7 +236,7 @@ class SectorAnalysisActivity : Activity() {
             }
             runOnUiThread {
                 if (gen != generation || gone) return@runOnUiThread
-                setBusy(false)
+                updateBusy(false)
                 result.fold(
                     { dir ->
                         sessionDir = null
@@ -285,7 +246,7 @@ class SectorAnalysisActivity : Activity() {
                         refresh()
                     },
                     { error ->
-                        status.text = "Import failed; previous selection kept."
+                        uiStatus = "Import failed; previous selection kept."
                         message(error.message ?: "Could not import the selected files.")
                     }
                 )
@@ -314,17 +275,17 @@ class SectorAnalysisActivity : Activity() {
 
     private fun clearSelection() {
         // Folder deletion can be slow on large imports: do it off the UI thread.
-        setBusy(true)
+        updateBusy(true)
         val gen = ++generation
         thread(name = "sector-clear") {
             runCatching { AnalysisStore.clearAll(importRoot) }
             runOnUiThread {
                 if (gen != generation || gone) return@runOnUiThread
-                setBusy(false)
+                updateBusy(false)
                 importDir = null
                 lastReport = null
                 lastLaps = emptyList()
-                status.text = "Selection cleared."
+                uiStatus = "Selection cleared."
                 renderResults()
             }
         }
@@ -335,19 +296,19 @@ class SectorAnalysisActivity : Activity() {
     private fun refresh() {
         if (busy) return
         sessionError?.let {
-            status.text = it
+            uiStatus = it
             renderResults()
             return
         }
         val session = sessionDir
         if (session == null && importDir == null &&
             AnalysisStore.current(importRoot) == null) {
-            status.text = "Choose RECORDED SESSIONS to analyze a log, or ADD FILES to import lap CSVs."
+            uiStatus = "Choose RECORDED SESSIONS to analyze a log, or ADD FILES to import lap CSVs."
             renderResults()
             return
         }
-        status.text = "Analyzing..."
-        setBusy(true)
+        uiStatus = "Analyzing..."
+        updateBusy(true)
         val gen = ++generation
         thread(name = "sector-analysis") {
             val outcome = runCatching {
@@ -394,22 +355,22 @@ class SectorAnalysisActivity : Activity() {
             }
             runOnUiThread {
                 if (gen != generation || gone) return@runOnUiThread
-                setBusy(false)
+                updateBusy(false)
                 outcome.fold(
                     { (dir, payload) ->
                         val (laps, loadWarnings) = payload
                         lastLaps = laps
                         importDir = dir
                         report.fold(
-                            { lastReport = it; status.text = "" },
+                            { lastReport = it; uiStatus = "" },
                             { error ->
                                 lastReport = null
-                                status.text = "Analysis failed: ${error.message ?: error.javaClass.simpleName}"
+                                uiStatus = "Analysis failed: ${error.message ?: error.javaClass.simpleName}"
                             }
                         )
                         if (laps.isEmpty()) {
                             lastReport = null
-                            status.text = "No completed runs with finalized telemetry yet; " +
+                            uiStatus = "No completed runs with finalized telemetry yet; " +
                                 "finish/close a run, then refresh."
                         }
                         renderResults(loadWarnings)
@@ -417,7 +378,7 @@ class SectorAnalysisActivity : Activity() {
                     { error ->
                         lastLaps = emptyList()
                         lastReport = null
-                        status.text = "Cannot analyze this source."
+                        uiStatus = "Cannot analyze this source."
                         renderResults()
                         message(error.message ?: "Unsupported telemetry file.")
                     }
@@ -470,7 +431,7 @@ class SectorAnalysisActivity : Activity() {
         tableBox.removeAllViews()
         val report = lastReport
         if (report == null || lastLaps.isEmpty()) {
-            warnings.text = extraWarnings.takeIf { it.isNotEmpty() }
+            uiWarnings = extraWarnings.takeIf { it.isNotEmpty() }
                 ?.let { "Warnings:\n" + it.joinToString("\n") } ?: ""
             summary.text = ""
             mapView.setLaps(emptyList())
@@ -509,7 +470,7 @@ class SectorAnalysisActivity : Activity() {
             report.laps.forEach { lap -> lap.warnings.forEach { add("${lap.label}: $it") } }
             lastLaps.forEach { lap -> lap.warnings.forEach { add("${lap.label}: $it") } }
         }.distinct()
-        warnings.text = buildString {
+        uiWarnings = buildString {
             if (report.insights.isNotEmpty()) {
                 append("Insights:\n")
                 append(report.insights.joinToString("\n"))
@@ -675,7 +636,7 @@ class SectorAnalysisActivity : Activity() {
             textSize = 11f
             setTextColor(color)
             gravity = Gravity.CENTER
-            typeface = Typeface.create(oxanium, if (bold) Typeface.BOLD else Typeface.NORMAL)
+            CockpitStyle.typography(this,bold,true)
             background = rounded(panel)
         }
 
@@ -735,21 +696,22 @@ class SectorAnalysisActivity : Activity() {
             textSize = sp.toFloat()
             setTextColor(color)
             gravity = Gravity.CENTER_VERTICAL
-            typeface = Typeface.create(oxanium, if (heading) Typeface.BOLD else Typeface.NORMAL)
+            CockpitStyle.typography(this,heading,text.any { it.isDigit() })
         }
 
     private fun actionButton(text: String) = Button(this).apply {
         this.text = text
         textSize = 11f
         setTextColor(cream)
-        background = rounded(accent)
+        background = rounded(panel)
         isAllCaps = false
         setPadding(dp(4), 0, dp(4), 0)
     }
 
     private fun rounded(color: Int) = GradientDrawable().apply {
         setColor(color)
-        cornerRadius = dp(8).toFloat()
+        cornerRadius = dp(12).toFloat()
+        setStroke(dp(1),cockpit.outline)
     }
 
     private fun rowHeight(height: Int) = LinearLayout.LayoutParams(-1, dp(height))
@@ -757,6 +719,7 @@ class SectorAnalysisActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        preferredRefId?.let { outState.putString("reference_lap",it) }
         sessionDir?.let { outState.putString(STATE_SESSION_NAME, it.name) }
         sessionError?.let { outState.putString(STATE_SESSION_NAME, "") }
     }

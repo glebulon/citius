@@ -1,6 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Citius" parent="android:Theme.Material.NoActionBar">
-        <item name="android:fontFamily">@font/oxanium</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#38BDF8</item>
+        <item name="android:windowBackground">#0E1116</item>
+        <item name="android:colorBackground">#161B22</item>
+        <item name="android:colorBackgroundFloating">#161B22</item>
+        <item name="android:textColorPrimary">#F1F5F9</item>
+        <item name="android:textColorSecondary">#94A3B8</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="Theme.Citius.Daylight" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#0369A1</item>
+        <item name="android:windowBackground">#F8FAFC</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:textColorPrimary">#0F172A</item>
+        <item name="android:textColorSecondary">#475569</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

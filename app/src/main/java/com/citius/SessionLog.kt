@@ -159,6 +159,7 @@ class SessionLog private constructor(
     }
 
     fun fix(fix: GpsFix) {
+        val lap = lapOrNull()
         val t = fix.receivedNanos
         val utc = utcMs(t)
         val iso = Instant.ofEpochMilli(utc).toString()
@@ -171,7 +172,7 @@ class SessionLog private constructor(
             write(
                 Table.GPS,
                 Csv.row(listOf(t, utc, fix.utc, fix.latitude, fix.longitude, fix.speedKmh) +
-                    accelFields + lapOrNull())
+                    accelFields + lap)
             )
             val alt = fix.altitudeMeters ?: latestAltitudeMeters
             writeUnifiedCsv(
@@ -182,7 +183,7 @@ class SessionLog private constructor(
                         latestSatellites, latestHdop,
                         null, null, null, null, null,
                         null, null, null
-                    ) + accelFields + listOf(null, null, null, null, lapOrNull())
+                    ) + accelFields + listOf(null, null, null, null, lap)
                 )
             )
         }
@@ -251,6 +252,7 @@ class SessionLog private constructor(
      * the overlay, not here). Not written to FIT.
      */
     fun cameraClock(before: PhoneStamp, after: PhoneStamp, mediaTime: Long, phase: String) {
+        val lap = lapOrNull()
         val midNs = (before.elapsedNs + after.elapsedNs) / 2
         val rttMs = String.format(Locale.US, "%.3f", (after.elapsedNs - before.elapsedNs) / 1e6)
         append(Table.CLOCK, Csv.row(listOf(
@@ -267,7 +269,7 @@ class SessionLog private constructor(
                         null, null, null, null, null,
                         null, null, phase,
                         null, null, null, null,
-                        mediaTime, rttMs, null, null, lapOrNull()
+                        mediaTime, rttMs, null, null, lap
                     )
                 )
             )
@@ -294,6 +296,7 @@ class SessionLog private constructor(
      * Not written to FIT.
      */
     fun gnssClock(elapsedNs: Long, gnssUtcMs: Long, uncertaintyMs: Double?) {
+        val lap = lapOrNull()
         append(Table.CLOCK, Csv.row(listOf(
             "gnss", elapsedNs, null, gnssUtcMs, null, fmt3(uncertaintyMs), null)))
         val utc = utcMs(elapsedNs)
@@ -308,7 +311,7 @@ class SessionLog private constructor(
                         null, null, null, null, null,
                         null, null, null,
                         null, null, null, null,
-                        null, null, gnssUtcMs, fmt3(uncertaintyMs), lapOrNull()
+                        null, null, gnssUtcMs, fmt3(uncertaintyMs), lap
                     )
                 )
             )
@@ -324,6 +327,25 @@ class SessionLog private constructor(
         val relS = (elapsedNs - start.elapsedNs) / 1e9
         append(Table.EVENTS, String.format(Locale.US, "%.3f %s %s: %s",
             relS, Instant.ofEpochMilli(utcMs(elapsedNs)), source, message))
+    }
+
+    /** Portable, exact timing metadata travels with the CSV, including single-run shares. */
+    fun lapTiming(kind: String, index: Int, gpsUtcSeconds: Double, elapsedNs: Long, duration: Double? = null) {
+        require(kind == "start" || kind == "finish")
+        val day = (gpsUtcSeconds % 86400.0 + 86400.0) % 86400.0
+        val gpsUtc = String.format(Locale.US, "%02d%02d%09.6f", day.toInt() / 3600,
+            day.toInt() / 60 % 60, day % 60.0)
+        val detail = "{\"event\":\"$kind\",\"lap\":$index" +
+            (duration?.let { ",\"duration_s\":$it" } ?: "") + "}"
+        val values = MutableList<Any?>(UNIFIED_CSV_HEADER.split(',').size) { null }
+        values[0] = elapsedNs
+        values[1] = utcMs(elapsedNs)
+        values[2] = Instant.ofEpochMilli(utcMs(elapsedNs)).toString()
+        values[3] = "lap"
+        values[4] = gpsUtc
+        values[19] = detail
+        values[values.lastIndex] = index
+        enqueue { writeUnifiedCsv(Csv.row(values)) }
     }
 
     private fun append(table: Table, lines: String) = enqueue { write(table, lines) }

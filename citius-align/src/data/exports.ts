@@ -16,6 +16,7 @@ import { csvField, csvRow, numeric } from '../core/csv.ts';
 import { isValidLatitude, isValidLongitude } from '../core/geo.ts';
 import { gpsUtcEpochMs, type ClockMap } from './session.ts';
 import { sessionObdSamples, type ObdSample } from './obd.ts';
+import { readLapTimings, lapEpochTimings, lapAt, lapDuration, lapDurationTag, type LapTiming } from './laps.ts';
 
 const MPH_PER_KMH = 1 / 1.609344;
 const STANDARD_GRAVITY = 9.80665;
@@ -141,7 +142,7 @@ export function buildExport(
           note = `${points.length} track points, true UTC (${ctx.cameraUtcMs == null ? 'camera clock unknown' : 'no UTC mapping for frame 0'})`;
         }
       }
-      return { content: gpxTrackXml(points, ctx.videoName, shiftMs, sessionObdSamples(ctx.records, ctx.clockMap)), note };
+      return { content: gpxTrackXml(points, ctx.videoName, shiftMs, sessionObdSamples(ctx.records, ctx.clockMap), lapEpochTimings(ctx.records)), note };
     }
   }
 }
@@ -213,6 +214,7 @@ export function raceRenderCsv(
   sync: RaceRenderSync,
 ): string {
   const entries: Entry[] = [];
+  const laps=readLapTimings(records,times);
   const cameraEvents: Array<{ t: number; label: string }> = [];
   const obdColumns = new Set<string>();
 
@@ -251,6 +253,8 @@ export function raceRenderCsv(
     // gnss_clock / camera_clock and unknown sources produce no rows.
   }
 
+  for(const lap of laps) for(const t of [lap.start,lap.end])
+    if(t!=null && !entries.some(entry=>entry.t===t)) entries.push({t});
   entries.sort((a, b) => a.t - b.t);
   cameraEvents.sort((a, b) => a.t - b.t);
   const seconds = (t: number) => fmt(t - sync.offsetSeconds, 3);
@@ -262,6 +266,9 @@ export function raceRenderCsv(
     lines.push(`# Camera ${event.label} at Time ${seconds(event.t)}`);
   }
   lines.push(`# Video frame 0 at Time 0 (offset ${sync.offsetSeconds.toFixed(3)} s, method ${sync.method})`);
+  if(laps[0]?.index===1 && entries[0] && laps[0].start>entries[0].t)
+    lines.push(lapDurationTag(0,laps[0].start-entries[0].t));
+  for(const lap of laps) if(lap.end!=null) lines.push(lapDurationTag(lap.index,lapDuration(lap)));
 
   const obdList = [...obdColumns];
   const heading: Array<string | number> = [
@@ -276,6 +283,7 @@ export function raceRenderCsv(
     'Y',
   ];
   if (obdList.length > 0) heading.push('OBD_Update', ...obdList);
+  if(laps.length) heading.push('Lap','Lap Time');
   lines.push(csvRow(heading));
 
   let gps: GpsState | null = null;
@@ -312,6 +320,11 @@ export function raceRenderCsv(
     if (obdList.length > 0) {
       row.push(obdUpdate ? 1 : 0);
       for (const column of obdList) row.push(obd.get(column) ?? '');
+    }
+    if(laps.length) {
+      const timing=lapAt(laps,t), last=laps.findLast(lap=>lap.start<=t+1e-8);
+      row.push(last?.end!=null && t>=last.end-1e-8 ? last.index+1:timing.index,
+        timing.elapsed==null ? '':timing.elapsed.toFixed(6));
     }
     lines.push(csvRow(row));
   }
@@ -402,7 +415,7 @@ function trimmed(value: number, decimals: number): string {
  * (what Insta360 Studio / VIRB Edit align against the video's creation
  * timestamp), or 0 for true UTC.
  */
-export function gpxTrackXml(points: GpxPoint[], name: string, offsetMs = 0, obd: ObdSample[] = []): string {
+export function gpxTrackXml(points: GpxPoint[], name: string, offsetMs = 0, obd: ObdSample[] = [], laps: LapTiming[] = []): string {
   const lines: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<gpx version="1.1" creator="citius-overlay"' +
@@ -436,13 +449,15 @@ export function gpxTrackXml(points: GpxPoint[], name: string, offsetMs = 0, obd:
     lines.push('      </trkpt>');
   }
   lines.push('    </trkseg>', '  </trk>');
-  if (obd.length) {
+  if (obd.length || laps.length) {
     lines.push('  <extensions><citius:obd>');
     for (const sample of obd) {
       const time = new Date(Math.round(sample.timeMs + offsetMs)).toISOString();
       lines.push(`    <citius:sample time="${time}" pid="${esc(sample.pid)}" channel="${esc(sample.channel)}" unit="${esc(sample.unit)}" value="${sample.value}"${sample.latencyMs == null ? '' : ` latency_ms="${sample.latencyMs}"`}/>`);
     }
-    lines.push('  </citius:obd></extensions>');
+    lines.push('  </citius:obd>');
+    if(laps.length) lines.push(`<citius:laps>${laps.map(lap=>`<citius:lap index="${lap.index}" start_ms="${lap.start+offsetMs}"${lap.duration==null?'':` duration_s="${lap.duration}"`}${lap.end==null?'':` end_ms="${lap.end+offsetMs}"`}/>`).join('')}</citius:laps>`);
+    lines.push('</extensions>');
   }
   lines.push('</gpx>');
   return `${lines.join('\n')}\n`;

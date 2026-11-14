@@ -37,6 +37,53 @@ class AutocrossTimingTest {
         assertEquals(AutocrossTiming.State.ARMED, engine.state)
     }
 
+    @Test fun stagingAgainAfterFinishStartsANewRecordingInTheSameSession() {
+        val engine = AutocrossTiming(course.copy(
+            staging = GeoPoint(0.001, -30.0 / METERS_PER_DEG), stagingRadiusMeters = 5.0))
+        val commands = mutableListOf<String>()
+        val completions = ArrayDeque<() -> Unit>()
+        val camera = CameraReconciler(
+            issueStart = { commands += "start"; completions.addLast(it) },
+            issueStop = { commands += "stop"; completions.addLast(it) })
+        fun accept(events: List<AutoEvent>) {
+            for (event in events) when (event) {
+                is AutoEvent.RecordingStarted -> {
+                    camera.want(true)
+                    camera.onCameraState(false, true)
+                    completions.removeFirst()()
+                }
+                is AutoEvent.RecordingStopped -> {
+                    camera.want(false)
+                    camera.onCameraState(false, false)
+                    completions.removeFirst()()
+                    camera.want(null) // service releases the closed run's control
+                    engine.breakContinuity()
+                }
+                else -> Unit
+            }
+        }
+        val firstStage = engine.feed(fixSpeed(-30.0, 43000.0, 0.0))
+        accept(firstStage)
+        nanos += 1_000_000_000L
+        val (firstRun, utc) = drive(engine, -25.0, finishX + 10.0, 43001.0)
+        accept(firstRun)
+        assertEquals(AutocrossTiming.State.ARMED, engine.state)
+        assertEquals(listOf("start", "stop"), commands)
+
+        // Simulate returning to staging after the first run's finalization.
+        nanos += 30_000_000_000L
+        val secondStage = engine.feed(fixSpeed(-30.0, utc + 30.0, 0.0))
+        assertEquals(2, secondStage.filterIsInstance<AutoEvent.RecordingStarted>().single().runIndex)
+        accept(secondStage)
+        nanos += 1_000_000_000L
+        val (secondRun, _) = drive(engine, -25.0, finishX + 10.0, utc + 31.0)
+        accept(secondRun)
+        assertEquals(listOf("start", "stop", "start", "stop"), commands)
+        assertTrue(secondRun.all { it.runIndex == 2 })
+        assertEquals(1, secondRun.filterIsInstance<AutoEvent.TimingFinished>().size)
+        assertEquals(AutocrossTiming.State.ARMED, engine.state)
+    }
+
     @Test fun manualStagingIsIdempotentAndTimerStillWaitsForStart() {
         val engine = AutocrossTiming(course)
         assertTrue(engine.stage(43000.0, nanos) is AutoEvent.RecordingStarted)

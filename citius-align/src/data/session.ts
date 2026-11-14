@@ -197,7 +197,7 @@ export function readSessionCsv(text: string, options: SessionOptions = {}): Sess
   const timeOf = (row: Record<string, string>, ns: number): number => {
     if (map == null) return ns;
     const source = (row['source'] ?? '').trim().toLowerCase();
-    if (source !== 'gps') return ns;
+    if (source !== 'gps' && source !== 'lap') return ns;
     const gnssMs = gpsUtcEpochMs(row['gps_utc'], row['iso_utc'], numeric(row['phone_utc_ms']));
     if (gnssMs == null) return ns;
     const resolved = ((gnssMs - map.b) / map.a) * 1e6;
@@ -285,6 +285,13 @@ export function readSessionCsv(text: string, options: SessionOptions = {}): Sess
       entry.samples.push({ t, v: toCanonical(value, unit.id) });
       obdSamples.set(id, entry);
       noteTime(t);
+      continue;
+    }
+
+    if (source === 'lap') {
+      accepted += 1;
+      noteTime(t);
+      events.push({t,source,kind:'lap',outcome:'',detail:row.detail ?? ''});
       continue;
     }
 
@@ -533,7 +540,7 @@ export function sessionRowTimes(
   const resolved = records.map((row) => {
     const ns = numeric(row['elapsed_ns']);
     if (ns == null) return null;
-    if (map != null && (row['source'] ?? '').trim().toLowerCase() === 'gps') {
+    if (map != null && ['gps', 'lap'].includes((row['source'] ?? '').trim().toLowerCase())) {
       const gnssMs = gpsUtcEpochMs(row['gps_utc'], row['iso_utc'], numeric(row['phone_utc_ms']));
       if (gnssMs != null) return ((gnssMs - map.b) / map.a) * 1e6;
     }

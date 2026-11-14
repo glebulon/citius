@@ -152,13 +152,20 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
      * Records into [file]. If the camera is already recording this is a no-op;
      * if a stop is pending it runs first (same worker queue, so order holds).
      */
-    fun start(file: File) = worker.post {
-        if (closed || !wantEnabled) {
-            event("start skipped: phone camera is off")
-            return@post
+    fun start(file: File) {
+        if (closed || !wantEnabled || state.recording) return
+        // Finalization can run before the worker consumes this request.
+        // Publish the pending start now so an immediate Stop cannot close its log.
+        update { copy(busy = true, status = "Starting video") }
+        worker.post {
+            if (closed || !wantEnabled) {
+                event("start skipped: phone camera is off")
+                update { copy(busy = false) }
+                return@post
+            }
+            if (recorder != null || starting) return@post
+            startLocked(file)
         }
-        if (recorder != null || starting) return@post
-        startLocked(file)
     }
 
     fun stop() = worker.post {
@@ -333,16 +340,19 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
     private fun startLocked(file: File) {
         val dev = device ?: run {
             event("start skipped: camera not open")
+            update { copy(busy = false, status = "Start failed: camera not open") }
             return
         }
         starting = true
         cancelRequested = false
-        recordingFile = file
+        // Only a successfully stopped MediaRecorder becomes a shareable MP4.
+        val partial = File(file.parentFile, file.name + ".part")
+        recordingFile = partial
         update { copy(busy = true, status = "Starting video") }
         try {
             val withAudio = app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
-            val rec = buildRecorder(file, withAudio)
+            val rec = buildRecorder(partial, withAudio)
             rec.prepare()
             val surfaces = listOfNotNull(previewSurface, rec.surface)
             dev.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
@@ -437,6 +447,10 @@ class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraS
         timing?.record("phone_stopCapture", before, after, failure, "file=${file?.name ?: ""}; $why")
         runCatching { rec.reset() }
         runCatching { rec.release() }
+        if (failure == null && file != null) {
+            val completed = File(file.parentFile, file.name.removeSuffix(".part"))
+            if (!file.renameTo(completed)) failure = IllegalStateException("Could not finalize ${completed.name}")
+        }
         if (failure != null) event("stop error ($why): ${describe(failure)}")
         else event("stopped ${file?.name ?: "video"} ($why)")
         if (wantEnabled && !closed) startPreviewSession()

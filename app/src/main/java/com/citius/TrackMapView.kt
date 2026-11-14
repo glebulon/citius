@@ -12,10 +12,11 @@ import kotlin.math.min
 
 /**
  * Offline track map: draws recorded GPS polylines colored by speed
- * (slow = muted green, fast = orange accent). Not a geographic basemap —
+ * (navy through cyan to gold). Not a geographic basemap —
  * a scaled XY projection of the fixes themselves.
  */
 class TrackMapView(context: Context) : View(context) {
+    private val cockpit = CockpitStyle(context)
     private var tracks: List<List<TelemetryPoint>> = emptyList()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -23,7 +24,7 @@ class TrackMapView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
     }
     private val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(168, 195, 184)
+        color = cockpit.muted
         textSize = 14f * resources.displayMetrics.scaledDensity
         textAlign = Paint.Align.CENTER
     }
@@ -57,13 +58,17 @@ class TrackMapView(context: Context) : View(context) {
         fun y(lat: Double) = yOff + (latSpan - (lat - minLat)).toFloat() * scale
 
         paint.strokeWidth = 5f * resources.displayMetrics.density
-        val slow = Color.rgb(90, 140, 110)
-        val fast = Color.rgb(232, 112, 69)
+        val low = Color.rgb(30, 58, 138)
+        val mid = Color.rgb(6, 182, 212)
+        val high = Color.rgb(250, 204, 21)
         for (track in tracks) {
             val vMax = track.mapNotNull { it.speedMps }.maxOrNull() ?: 1.0
             for (i in 1 until track.size) {
                 val v = track[i].speedMps ?: track[i - 1].speedMps ?: continue
-                val f = (v / vMax).coerceIn(0.0, 1.0).toFloat()
+                val fraction = (v / vMax).coerceIn(0.0, 1.0).toFloat()
+                val slow = if (fraction < .5f) low else mid
+                val fast = if (fraction < .5f) mid else high
+                val f = if (fraction < .5f) fraction * 2 else (fraction - .5f) * 2
                 paint.color = Color.rgb(
                     (Color.red(slow) + (Color.red(fast) - Color.red(slow)) * f).toInt(),
                     (Color.green(slow) + (Color.green(fast) - Color.green(slow)) * f).toInt(),
@@ -74,7 +79,7 @@ class TrackMapView(context: Context) : View(context) {
             }
             // Start marker at the first fix.
             paint.style = Paint.Style.FILL
-            paint.color = Color.WHITE
+            paint.color = cockpit.text
             canvas.drawCircle(x(track.first().position.longitude),
                 y(track.first().position.latitude), paint.strokeWidth, paint)
             paint.style = Paint.Style.STROKE

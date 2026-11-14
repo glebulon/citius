@@ -2,7 +2,32 @@
 
 A single Android app for track sessions. It logs a Bluetooth GPS, controls an
 Insta360 Ace Pro, and logs OBD-II data from an ELM327 adapter. Native Kotlin,
-programmatic Views, no Compose. Package `com.citius`, minSdk 28, target/compile SDK 36.
+Jetpack Compose Material 3 recorder and telemetry dashboards, with themed native
+Views for equipment setup, session dialogs, and GPS gate picking.
+Package `com.citius`, minSdk 28, target/compile SDK 36.
+
+### Cockpit interface
+
+The launcher is the actual recorder dashboard: service-owned session timing,
+GPS speed/sample rate/satellites, equipment connections, tracks, recorded sessions,
+and analysis. **DAYLIGHT / CARBON** switches the persistent app-wide palette,
+including device setup, session dialogs and map controls. Recording continues in
+the existing service across a theme change.
+
+**ANALYZE** opens recorded-session/imported-CSV telemetry in the cockpit layout:
+elapsed split and real sector cards, GPS speed heatmap, speed/reference/delta and
+recorded accelerator pedal charts, sector jumps, and a pinned replay slider.
+Choose a lap with the lap selector and the comparison with the reference pill.
+The full comparison table retains sector, summary, split and channel modes.
+Source notes explain analysis limitations and derived metrics.
+
+All scrubbing uses normalized recorded distance. Replay follows recorded elapsed
+time and suspends in the background. There is no demo entry or generated vehicle
+data. Missing channels remain blank: brake pressure and gear are unavailable in
+the current telemetry model, and GPS deceleration is labeled as a proxy rather
+than brake input. Cyan/orange deltas include arrows and signs, best sectors use a
+star and text, reference speed is dashed, and numbers use tabular numerals.
+Small colored text is adjusted for contrast against the cockpit surfaces.
 
 ## What it does
 
@@ -11,7 +36,7 @@ programmatic Views, no Compose. Package `com.citius`, minSdk 28, target/compile 
   coordinates. Shows the RMC rate and the rate of distinct sub-second GPS
   timestamps, and reports "10 Hz VERIFIED" after 3+ s at 9+ unique timestamps/s.
 - **Camera**: an Insta360 camera controlled over **BLE only** (no camera Wi-Fi)
-  through Insta360 Android SDK 2.1.5. CONNECT CAMERA scans for 10 s, then you
+  through Insta360 Android SDK 2.2.6. CONNECT CAMERA scans for 10 s, then you
   pick the camera. Recording starts and stops with the log. The camera's
   recording state is read back every 1.5 s.
 - **OBD-II**: a paired Bluetooth Classic ELM327 (PIN-paired). Uses automatic
@@ -98,6 +123,31 @@ To copy the logs to a PC:
 ## Autocross sessions
 
 ## Camera clock diagnostics
+
+Version 0.17 separates run finalization from ending an armed session. After a
+finished run stops recording, entering staging opens the next run log and starts
+the camera again. Only END SESSION disarms the session. Closed runs can be
+examined and exported between runs. If camera Stop cannot be confirmed within
+30 seconds, telemetry closes and remains exportable; the session stays armed,
+but staging waits for camera recovery. CAMERA STOP UNCONFIRMED persists across
+app restarts until a connected camera reports idle.
+
+Camera connections stay on BLE unless USE WIFI TRANSPORT is selected while idle.
+Losing the camera WiFi invalidates its Android network handle; recovery tries
+BLE rather than opening sockets repeatedly on the expired handle.
+
+Camera diagnostics includes RECORDING TEST UTILITY. It can scan/connect, start,
+queue Stop behind Start, retry, select minimal/production traffic, toggle GPS,
+preview, clocks and periodic polling, log observations, and save/share test logs.
+It uses the same service and recording command queue as real sessions. Test logs
+live under `Android/data/com.citius/files/camera-tests/`. Debug APKs additionally
+provide a shell-only ADB entry; see [the live test instructions](docs/2026-11-13-session-lockup.md).
+
+Unified CSVs now include `source=lap` rows with exact interpolated GPS start and
+finish boundaries and the GPS-derived duration. Citius Align retains them in
+native RaceRender CSV, GPX extensions and FIT lap summaries; staging labels
+alone never establish a timing start. Recorded acceleration uses positive
+longitudinal for speeding up and positive lateral for turning right.
 
 Tap **DIAGNOSTICS** beside the camera status to check the phone UTC time,
 camera media-clock reading, measured camera-minus-phone offset, read latency,

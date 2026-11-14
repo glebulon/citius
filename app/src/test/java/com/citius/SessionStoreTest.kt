@@ -12,6 +12,16 @@ import org.junit.rules.TemporaryFolder
 class SessionStoreTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun unfinishedPhoneVideoIsExcludedFromSharing() {
+        val dir = session("20261114-010000", mapOf(
+            "20261114-010000.csv" to "telemetry",
+            "run-001.mp4.part" to "still writing",
+            "run-002.mp4" to "finalized"))
+        val info = SessionStore.info(dir)
+        assertEquals(listOf("run-002.mp4"), info.videos.map { it.name })
+        assertEquals(setOf("20261114-010000.csv", "run-002.mp4"), info.shareable.map { it.name }.toSet())
+    }
+
     private fun session(name: String, files: Map<String, String>): File {
         val dir = File(tmp.root, name)
         dir.mkdirs()
