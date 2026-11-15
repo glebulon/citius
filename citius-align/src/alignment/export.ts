@@ -7,6 +7,8 @@ import {
   type ExportSettings,
   type Log,
 } from "./model.ts";
+const RAW_ACCEL_ZERO = 32768, RAW_ACCEL_PER_G = 1000;
+const byIdHas = (channels: { id: string; times: number[] }[], id: string) => channels.some(c => c.id === id && c.times.length);
 const encoder = new TextEncoder();
 const esc = (s: string) =>
   s
@@ -55,8 +57,8 @@ export function report(
     exportedChannels: measured(log, settings).map(c => ({ id: c.id, samples: c.times.length })),
     gpsContinuity: gpsContinuity(log, settings),
     editorSupport: {
-      gpxAcceleration: "Citius extension only. Insta360 Studio did not display these fields in the user's import test. GPX is a GPS-track export, not a verified Studio acceleration export.",
-      fitAcceleration: "Native calibrated X/Y fields in g. Verified with Garmin's decoder; Insta360 Studio display is not verified.",
+      gpxAcceleration: "Garmin gpxacc:AccelerationExtension in g (z is an unmeasured 0 g, required by the schema) plus Citius m/s2 extensions. VIRB Edit's GMetrixConverter lists eAcceleration for it; Insta360 Studio does not display it.",
+      fitAcceleration: "Calibrated X/Y in g plus raw X/Y/Z counts and a 3D sensor calibration message (z is an unmeasured 0 g). VIRB Edit's GMetrixConverter lists eAcceleration for it; Insta360 Studio display is not verified.",
       displayUnits: "Controlled by the destination dashboard, not GPX/FIT numeric units. Insta360 Studio uses measureUnit=british for Imperial.",
     },
     acceleration: "Recorded acceleration; Citius GPS acceleration is GPS-derived, not an IMU measurement. FIT maps longitudinal to X and lateral to Y in g; Z remains absent. GPX acceleration uses Citius extensions and may be ignored by editors.",
@@ -168,6 +170,11 @@ function gpx(log: Log, s: ExportSettings): string {
       );
       if (v != null) lines.push(`<citius:${tag}>${v}</citius:${tag}>`);
     }
+    // VIRB Edit reads G-Force from gpxacc (x/y/z required, in g); z is an unmeasured neutral 0 g, not a reading.
+    const lonA = recorded(channels.find(c => c.id === "accel.longitudinal"), t, ordinal),
+      latA = recorded(channels.find(c => c.id === "accel.lateral"), t, ordinal);
+    if (lonA != null && latA != null)
+      lines.push(`<gpxacc:AccelerationExtension><gpxacc:accel offset="0" x="${lonA / 9.80665}" y="${latA / 9.80665}" z="0"/></gpxacc:AccelerationExtension>`);
     const speed = recorded(channels.find(c => c.id === "gps.speed"), t, ordinal),
       heading = recorded(channels.find(c => c.id === "gps.heading"), t, ordinal);
     if (speed != null || heading != null) {
@@ -279,6 +286,13 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
     deviceIndex: "creator",
   });
   write(Profile.MesgNum.USER_PROFILE, { speedSetting: "statute", distSetting: "statute" });
+  // VIRB Edit ignores accelerometer_data without raw counts and this calibration (verified with GMetrixConverter).
+  if (byIdHas(channels, "accel.longitudinal") && byIdHas(channels, "accel.lateral"))
+    write(Profile.MesgNum.THREE_D_SENSOR_CALIBRATION, {
+      timestamp: stamp(startMs), sensorType: "accelerometer",
+      calibrationFactor: 1, calibrationDivisor: RAW_ACCEL_PER_G, levelShift: RAW_ACCEL_ZERO,
+      offsetCal: [0, 0, 0], orientationMatrix: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    });
   const developer = {
     developerDataIndex: 0,
     applicationId: [...encoder.encode("citius-align-web")],
@@ -376,9 +390,14 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
       });
     const longitudinal = recorded(byId.get("accel.longitudinal"), t, ordinal),
       lateral = recorded(byId.get("accel.lateral"), t, ordinal);
+    // Raw counts need all three axes. VIRB Edit needs the whole triple; Z is an unmeasured neutral 0 g, not a reading.
+    const raw = (g: number) => RAW_ACCEL_ZERO + Math.round((g / 9.80665) * RAW_ACCEL_PER_G),
+      rawX = longitudinal == null ? NaN : raw(longitudinal), rawY = lateral == null ? NaN : raw(lateral),
+      hasRaw = [rawX, rawY].every(v => v >= 0 && v <= 0xffff);
     if (longitudinal != null || lateral != null)
       write(Profile.MesgNum.ACCELEROMETER_DATA, {
         timestamp: stamp(ms), timestampMs: fraction, sampleTimeOffset: [0],
+        ...(hasRaw ? { accelX: [rawX], accelY: [rawY], accelZ: [RAW_ACCEL_ZERO] } : {}),
         ...(longitudinal == null ? {} : { calibratedAccelX: [longitudinal / 9.80665] }),
         ...(lateral == null ? {} : { calibratedAccelY: [lateral / 9.80665] }),
       });

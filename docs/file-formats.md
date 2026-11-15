@@ -12,7 +12,7 @@ it does not emit `.fit`. Exported files carry the destination editor in the name
 | File | Editor | Verification |
 |---|---|---|
 | `<stem>-insta360.fit` | Insta360 Studio | accel gauge verified (FIT `accelerometer_data`) |
-| `<stem>-virb.gpx` | Virb Edit | "G-Force" channel verified (gpxacc namespace) |
+| `<stem>-virb.gpx` | Virb Edit | `eAcceleration` verified with GMetrixConverter (gpxacc namespace); FIT also works |
 | `<stem>-racerender.csv` | RaceRender | RaceChrono format-2 layout |
 | `<stem>-alignment.json` | project file | unchanged |
 
@@ -78,13 +78,22 @@ telemetry-parser-style tools.
 
 ## GPX — Virb Edit path
 
-- Virb Edit ignores FIT `accelerometer_data` (tested: VIRB identity, device_info,
-  raw+calibrated fields, Z — still no G-Force channel).
-- Virb reads **`gpxacc:AccelerationExtension`** — the GoPro telemetry format:
+- Virb reads **`gpxacc:AccelerationExtension`**:
   `xmlns:gpxacc="http://www.garmin.com/xmlschemas/AccelerationExtension/v1"`,
-  `<gpxacc:accel offset="0" x="lon_g" y="lat_g" z="1"/>` inside each trkpt's
-  `<extensions>` (values in g; z=1 is a documented gravity baseline).
+  `<gpxacc:accel offset="0" x="lon_g" y="lat_g" z="0"/>` inside each trkpt's
+  `<extensions>`. Values are in g; x/y/z are all required by the schema. Z is an
+  unmeasured neutral 0 g (earlier exports used 1).
+- Virb also reads FIT `accelerometer_data`, but only when the file has raw
+  `accel_x/y/z` counts (uint16, zero = 32768) AND a `three_d_sensor_calibration`
+  message (factor 1, divisor 1000, level_shift 32768). Calibrated fields alone, or
+  raw X/Y without Z, or calibration without raw counts, give no acceleration.
+- Check any export without the GUI: `GMetrixConverter.exe -i file -a` must list
+  `eAcceleration_5` next to `eGenericBegin_4` (position); add `-o out.json -d
+  eAcceleration_5` to see the decoded x/y/z values.
 - Plain `gpxtpx` TrackPointExtension has NO accel element — irrelevant for G-force.
+- Lap time: neither file type puts lap data into VIRB's converter output. Insta360
+  Studio is believed not to support laps at all (unverified). RaceRender CSV is the
+  only verified lap-time path.
 
 ## RaceRender CSV — RaceChrono "format 2"
 

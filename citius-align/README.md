@@ -100,10 +100,12 @@ or **Statute** in VIRB Edit's unit settings; FIT also includes the statute
 display preference. FIT includes both legacy and enhanced speed, complete GPS
 metadata, and native calibrated acceleration X (longitudinal) / Y (lateral) in g.
 Citius records GPS-derived acceleration, not an IMU measurement; Z is absent.
-GPX uses Garmin TrackPointExtension v2 for speed/course; acceleration remains a
-Citius extension, which the user's Studio GPX import did not display. Native FIT
-serialization is verified with Garmin's decoder; Studio's acceleration display
-has not been verified. Studio separately saves both the enabled widgets and
+GPX uses Garmin TrackPointExtension v2 for speed/course and the Garmin
+`gpxacc:AccelerationExtension` (g) for VIRB Edit; Insta360 Studio ignores it. FIT adds raw X/Y/Z
+counts and a 3D sensor calibration message, which VIRB Edit requires before it reads
+`accelerometer_data`. Z is an unmeasured 0 g in both. Verify with VIRB Edit's
+`GMetrixConverter.exe -i file -a`, which must list `eAcceleration`. Studio's FIT acceleration
+display has not been verified. Studio separately saves both the enabled widgets and
 the units in each dashboard. Its Imperial setting is `measureUnit: "british"`;
 neither importing a file nor converting its numeric speed enables the gauge or
 changes that display setting.

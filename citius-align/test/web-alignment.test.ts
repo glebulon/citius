@@ -74,6 +74,15 @@ describe("browser alignment core", () => {
     assert.deepEqual(accel[1].calibratedAccelX, [-1]);
     assert.equal(accel[1].calibratedAccelY, undefined);
     assert.equal(accel[0].calibratedAccelZ, undefined);
+    assert.deepEqual(accel[0].accelX, [32768]);
+    assert.deepEqual(accel[0].accelY, [32768 - 250]);
+    assert.deepEqual(accel[0].accelZ, [32768]);
+    assert.equal(accel[1].accelX, undefined);
+    const calibration = result.messages.threeDSensorCalibrationMesgs!;
+    assert.equal(calibration.length, 1);
+    assert.equal(calibration[0].sensorType, "accelerometer");
+    assert.equal(calibration[0].levelShift, 32768);
+    assert.equal(calibration[0].calibrationDivisor, 1000);
     assert.equal(accel[0].timestampMs, 531);
     const speed = result.messages.recordMesgs!.find(r => r.speed != null)!;
     assert.equal(speed.speed, 10);
@@ -82,6 +91,11 @@ describe("browser alignment core", () => {
     assert.equal(result.messages.userProfileMesgs![0].speedSetting, "statute");
     const xml = new TextDecoder().decode(exportLog(input, settings, "gpx").bytes);
     assert.match(xml, /<gpxtpx:speed>10<\/gpxtpx:speed>/);
+    const accelerations = [...xml.matchAll(/<gpxacc:accel offset="0" x="([^"]+)" y="([^"]+)" z="0"\/>/g)];
+    assert.equal(accelerations.length, 1);
+    assert.equal(Number(accelerations[0][1]), 0);
+    assert.ok(Math.abs(Number(accelerations[0][2]) + 2.45 / 9.80665) < 1e-9);
+    assert.equal(parseLog("roundtrip.gpx", exportLog(input, settings, "gpx").bytes).samples > 0, true);
   });
   it("clips pre-roll and post-roll without resetting sample times or filling frame zero", () => {
     const s = { ...settings, offset: 0.1, videoDuration: 1, speedUnit: "mph" as const };

@@ -128,4 +128,36 @@ class SectorTelemetryTest {
         assertFalse(lap.complete)
         assertTrue(lap.samples.isEmpty())
     }
+
+    @Test fun nativeCsvPairsTheHighestPriorityPedalChannelWithGpsFixes() {
+        val dir = temp.newFolder("pedals")
+        val header = SessionLog.UNIFIED_CSV_HEADER
+        fun row(values: Map<String, Any?>) = Csv.row(header.split(",").map { values[it] })
+        fun gps(ns: Long, utc: String, lat: Double) = row(mapOf(
+            "elapsed_ns" to ns, "source" to "gps", "gps_utc" to utc,
+            "latitude" to lat, "longitude" to -71, "speed_kmh" to 36))
+        fun pedal(ns: Long, channel: String, value: Any?, unit: String = "%") = row(mapOf(
+            "elapsed_ns" to ns, "source" to "obd", "obd_channel" to channel,
+            "obd_value" to value, "obd_unit" to unit))
+        val rows = listOf(
+            // A lower-priority channel is dropped once a better one appears.
+            pedal(900_000_000L, "Accel pedal D", 30),
+            pedal(920_000_000L, "Throttle position", 55), // Not a pedal channel.
+            pedal(930_000_000L, "Relative accel pedal", 66, "rpm"), // Wrong unit.
+            pedal(940_000_000L, "Relative accel pedal", 140), // Out of range.
+            pedal(950_000_000L, "Relative accel pedal", 40),
+            pedal(1_000_000_000L, "Relative accel pedal", 60),
+            gps(1_000_000_000L, "120000.000", 42.0),
+            gps(1_050_000_000L, "120000.250", 42.00003),
+            pedal(1_100_000_000L, "Relative accel pedal", 80),
+            gps(1_500_000_000L, "120000.500", 42.00006)
+        )
+        File(dir, "${dir.name}.csv").writeText(header + "\n" + rows.joinToString("\n"))
+
+        val lap = SectorTelemetry.readSession(dir).single()
+        assertEquals(3, lap.samples.size)
+        assertEquals(60.0, lap.samples[0].pedalPercent!!, 1e-9) // Exact timestamp match.
+        assertEquals(70.0, lap.samples[1].pedalPercent!!, 1e-9) // Interpolated inside 500 ms.
+        assertNull(lap.samples[2].pedalPercent) // No following sample: not extrapolated.
+    }
 }
