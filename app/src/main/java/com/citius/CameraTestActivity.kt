@@ -53,21 +53,24 @@ class CameraTestActivity : Activity() {
             this.text = text; setTextColor(style.text); textSize = 14f
             box.addView(this)
         }
-        label("INSTA360 RECORDING TEST").textSize = 22f
-        label("SDK-reported state needs comparison with the camera screen. Minimal mode disables GPS injection, preview and clock traffic. Stop can queue behind Start. END TEST saves logs after stop, with a 30-second limit.")
+        label("EXTERNAL CAMERA RECORDING TEST").textSize = 22f
+        label("Compare reported recording state with the camera screen. Insta360 minimal mode disables GPS injection, preview and clock traffic. Stop can queue behind Start. END TEST saves logs after stop, with a 30-second limit.")
         status = label("Connecting to recorder…")
         fun button(title: String, action: () -> Unit) {
             box.addView(PressFeedbackButton(this).apply { text = title; setOnClickListener { action() } })
         }
         fun command(title: String, name: String) = button(title) { send(name) }
         command("OPEN TEST LOG", "open")
-        command("SCAN CAMERAS", "scan")
+        command("SCAN INSTA360 CAMERAS", "scan")
+        command("SCAN GOPRO CAMERAS (BLE)", "gopro-scan")
         argument = EditText(this).apply {
             hint = "Camera address, observation, or off for an option"
             setTextColor(style.text); setHintTextColor(style.muted)
             box.addView(this)
         }
-        command("CONNECT SELECTED ADDRESS (BLE)", "connect")
+        command("CONNECT INSTA360 ADDRESS (BLE)", "connect")
+        command("CONNECT HERO7 (BLE)", "gopro-ble")
+        command("CONNECT HERO7 (JOIN CAMERA WI-FI FIRST)", "gopro")
         command("START RECORDING", "start")
         command("STOP RECORDING", "stop")
         command("RETRY FAILED COMMAND", "retry")

@@ -3,7 +3,7 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { readSessionCsv, sessionRowTimes } from "../data/session.ts";
 import { parseCsvObjects, numeric } from "../core/csv.ts";
 import { add, channel, finish, type Log } from "./model.ts";
-import { readCameraCalibrations } from './cameraClock.ts';
+import { readCameraCalibrations, readCameraTimeZoneSeconds } from './cameraClock.ts';
 import { readLapTimings } from '../data/laps.ts';
 
 type Obj = Record<string, unknown>;
@@ -87,6 +87,7 @@ function csv(name: string, text: string): Log {
     embeddedOffset: null,
     cameraProbes: session.cameraProbes,
     cameraCalibrations: readCameraCalibrations(records),
+    cameraTimeZoneSeconds: readCameraTimeZoneSeconds(records),
     originElapsedNs: session.originElapsedNs,
     events: session.events,
     laps: readLapTimings(records, rowTimes.times),

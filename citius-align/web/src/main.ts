@@ -10,7 +10,7 @@ import {
   type ExportFormat,
 } from "../../src/alignment/model.ts";
 import { readVideoClock } from "../../src/alignment/video.ts";
-import { suggest } from "../../src/alignment/sync.ts";
+import { resolveVideoUtc, suggest } from "../../src/alignment/sync.ts";
 import {
   readProject,
   matches,
@@ -199,6 +199,13 @@ function setOffset(value: number, label: string, writeInput = true) {
 function updateSuggestion() {
   if (!log || !videoFile) return;
   suggestion = suggest(log, clock);
+  if (!clockCustom && clock.utcMs == null) {
+    const resolved = resolveVideoUtc(log, clock, suggestion.offset);
+    if (resolved.utcMs != null) {
+      clockInput.value = new Date(resolved.utcMs).toISOString();
+      if (!video.error) text("video-meta", resolved.source);
+    }
+  }
   text(
     "suggestion-title",
     `${suggestion.source}${suggestion.offset == null ? "" : ` · ${signed(suggestion.offset)} s`}`,

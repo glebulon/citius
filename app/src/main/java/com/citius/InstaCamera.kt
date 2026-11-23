@@ -30,35 +30,16 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-data class CameraState(
-    val connected: Boolean = false,
-    val scanning: Boolean = false,
-    val busy: Boolean = false,
-    val recording: Boolean = false,
-    val name: String = "",
-    val status: String = "Not connected",
-    val clockStatus: String = "Phone clock not synchronized",
-    /** True when commands travel over the camera's WiFi AP instead of BLE. */
-    val wifi: Boolean = false,
-    /** The SDK dropped the command channel (or the camera network vanished); commands go nowhere until it is reopened. */
-    val linkLost: Boolean = false,
-    /** A sent Start or lost link has not yet been resolved by capture state or Stop. */
-    val captureUncertain: Boolean = false,
-    val captureError: String? = null
-) {
-    val controlAvailable get() = connected && !linkLost && !captureUncertain
-}
-
 /**
  * Insta360 camera control over BLE or optional WiFi through Insta360 Android SDK 2.2.6.
  * Tested with an Ace Pro. All state changes happen on the main thread.
  */
-class InstaCamera(private val app: Application, private val onChanged: (CameraState) -> Unit) {
+class InstaCamera(private val app: Application, private val onChanged: (CameraState) -> Unit) : RecordingCamera {
     data class TestOptions(val gps: Boolean = false, val preview: Boolean = false,
                            val clocks: Boolean = false, val polling: Boolean = true)
     var testOptions: TestOptions? = null
         private set
-    var traceTiming: TimingSink? = null
+    var traceTiming: CameraTimingSink? = null
 
     fun configureTest(options: TestOptions?) {
         check(!state.busy && !state.recording) { "Stop the camera before changing test options" }
@@ -67,12 +48,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         event("test options: ${options ?: "production"}")
     }
 
-    /** Receives phone timestamps bracketing each recording SDK call. */
-    fun interface TimingSink {
-        fun record(action: String, before: PhoneStamp, after: PhoneStamp, failure: Throwable?, detail: String)
-    }
-
-    var timing: TimingSink? = null
+    override var timing: CameraTimingSink? = null
     private fun recordTiming(action: String, before: PhoneStamp, after: PhoneStamp,
                              failure: Throwable?, detail: String) {
         timing?.record(action, before, after, failure, detail)
@@ -127,7 +103,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     /** Frames delivered by the preview stream since it was last started. */
     var streamFramesSeen = 0
         private set
-    var state = CameraState()
+    override var state = CameraState()
         private set
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -277,7 +253,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     }
 
     /** Read-only: checking the clocks never changes the camera time. */
-    fun checkClock() {
+    override fun checkClock() {
         val device = connectedCamera()
         task("Checking camera clock") {
             repeat(3) { index ->
@@ -309,7 +285,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         }
     }
 
-    fun synchronizeClock() {
+    override fun synchronizeClock() {
         val device = connectedCamera()
         check(state.controlAvailable) { "Recover the camera before changing its clock" }
         check(!state.recording) { "Stop recording before setting camera time" }
@@ -447,7 +423,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
      * finishes and the camera is no longer busy — used for desired-state
      * reconciliation so a queued stop is never issued concurrently.
      */
-    fun startRecording(onStarted: () -> Unit = {}, afterAttempt: () -> Unit = {}) {
+    override fun startRecording(onStarted: () -> Unit, afterAttempt: () -> Unit) {
         connectedCamera()
         check(!state.captureUncertain) { "Camera capture state is unknown; send Stop before starting again" }
         if (state.recording) {
@@ -498,7 +474,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
     }
 
     /** [after] runs once the stop attempt finishes, whether or not it succeeded. */
-    fun stopRecording(after: () -> Unit = {}) {
+    override fun stopRecording(after: () -> Unit) {
         connectedCamera()
         task("Stopping video recording", after) {
             val device = liveDevice()
@@ -600,7 +576,7 @@ class InstaCamera(private val app: Application, private val onChanged: (CameraSt
         runCatching { camera?.preview?.stopStream() }
     }
 
-    fun disconnect() {
+    override fun disconnect() {
         check(!state.captureUncertain) { "Camera capture state is unknown; reconnect and stop it before disconnecting" }
         check(!state.recording) { "Stop the log (camera recording) before disconnecting the camera" }
         check(!state.busy) { "Wait for the current camera command" }

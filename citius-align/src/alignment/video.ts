@@ -1,5 +1,11 @@
 /** Read only MP4 metadata and a bounded trailer. Never load or upload the full video. */
 import type { VideoClock } from "./model.ts";
+import {
+  parseGoProMoov,
+  readGoProGpsFrameZeroUtcMs,
+  readGoProMotion,
+  type GpmfSampleSpan,
+} from "./gopro.ts";
 export interface Trailer {
   firstFrameUs: number;
   /** A GPS timestamp, not a documented UTC anchor for frame zero. */
@@ -7,6 +13,7 @@ export interface Trailer {
   rawGyro?: boolean;
   gyroTimestamp?: number;
   hasGyroTimestamp?: boolean;
+  goproSamples?: GpmfSampleSpan[];
 }
 const MAGIC = "8db42d694ccc418790edff439fe026bf";
 export function parseTrailer(
@@ -93,6 +100,7 @@ export function parseTrailer(
  * Samples are averaged into 200 ms bins for alignment, never exported as measurements.
  */
 export async function readVideoMotion(file: Blob, trailer: Trailer): Promise<import("./motion.ts").MotionSample[]> {
+  if (trailer.goproSamples?.length) return readGoProMotion(file, trailer.goproSamples);
   if (file.size < 78 || trailer.rawGyro == null) return [];
   const tail = new Uint8Array(await file.slice(Math.max(0, file.size - 1024 * 1024)).arrayBuffer());
   const v = new DataView(tail.buffer, tail.byteOffset, tail.byteLength), n = tail.length;
@@ -178,29 +186,62 @@ export async function readVideoClock(file: Blob): Promise<VideoClock> {
   const tail = new Uint8Array(
     await file.slice(Math.max(0, file.size - 4 * 1024 * 1024)).arrayBuffer(),
   );
-  const trailer = parseTrailer(tail, file.size);
+  let trailer = parseTrailer(tail, file.size);
   let movie = { utcMs: null as number | null, duration: null as number | null },
+    gopro: ReturnType<typeof parseGoProMoov> = { isGoPro: false, samples: [] },
     pos = 0;
   for (let count = 0; count < 256 && pos + 8 <= file.size; count++) {
     const head = new Uint8Array(await file.slice(pos, pos + 16).arrayBuffer()),
       v = new DataView(head.buffer);
     let size = v.getUint32(0);
+    let boxHead = 8;
     const kind = type(head, 4);
     if (size === 1) {
       if (head.length < 16) break;
       size = Number(v.getBigUint64(8));
+      boxHead = 16;
     }
     if (size === 0) size = file.size - pos;
-    if (!Number.isSafeInteger(size) || size < 8 || pos + size > file.size)
+    if (!Number.isSafeInteger(size) || size < boxHead || pos + size > file.size)
       break;
     if (kind === "moov") {
-      if (size <= 32 * 1024 * 1024)
-        movie = parseMovie(
-          new Uint8Array(await file.slice(pos, pos + size).arrayBuffer()),
+      if (size <= 32 * 1024 * 1024) {
+        const moovBytes = new Uint8Array(
+          await file.slice(pos, pos + size).arrayBuffer(),
         );
+        movie = parseMovie(moovBytes);
+        gopro = parseGoProMoov(moovBytes.subarray(boxHead), file.size);
+      }
       break;
     }
     pos += size;
+  }
+  if (gopro.isGoPro && !trailer) {
+    if (gopro.samples.length) {
+      trailer = { firstFrameUs: 0, goproSamples: gopro.samples };
+    }
+    const gpsUtcMs = gopro.samples.length
+      ? await readGoProGpsFrameZeroUtcMs(file, gopro.samples)
+      : null;
+    if (gpsUtcMs != null) {
+      return {
+        utcMs: gpsUtcMs,
+        source: "GoPro GPMF GPS UTC estimate",
+        duration: movie.duration,
+        trailer,
+      };
+    }
+    return {
+      // GoPro HERO7 mvhd.creation_time stores local camera time without timezone.
+      utcMs: null,
+      goproLocalMs: movie.utcMs,
+      source:
+        movie.utcMs != null
+          ? "GoPro local camera clock (pair log or enter UTC)"
+          : "No readable video timestamp",
+      duration: movie.duration,
+      trailer,
+    };
   }
   return {
     // Metadata field 36 is first_gps_timestamp. It cannot establish first-frame

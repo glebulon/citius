@@ -71,10 +71,10 @@ class CameraRecordingWorkflowTest {
             if (!service.camera.state.connected) {
                 val scanned = CountDownLatch(1)
                 var found = false
-                main { service.camera.scan { devices -> found = devices.any { it.address == address }; scanned.countDown() } }
+                main { service.selectInsta().scan { devices -> found = devices.any { it.address == address }; scanned.countDown() } }
                 assertTrue(scanned.await(20, TimeUnit.SECONDS))
                 assertTrue("Camera not advertised during scan; leave camera awake and idle", found)
-                main { service.camera.connect(address) }
+                main { service.selectInsta().connect(address) }
             }
             await("camera connected") { service.camera.state.connected && !service.camera.state.busy }
             if (!service.camera.state.controlAvailable) {

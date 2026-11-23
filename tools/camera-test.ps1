@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('open','scan','connect','start','stop','retry','status','minimal','production','gps','preview','clocks','poll','no-poll','wifi','ble','note','end','save')]
+    [ValidateSet('open','scan','connect','gopro','gopro-pull','gopro-scan','gopro-ble','start','stop','retry','status','minimal','production','gps','preview','clocks','poll','no-poll','wifi','ble','note','end','save')]
     [string]$Command = 'status',
     [string]$Argument = '',
     [string]$Serial = '',

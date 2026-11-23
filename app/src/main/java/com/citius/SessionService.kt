@@ -50,7 +50,13 @@ class SessionService : Service() {
     internal var obdStatusText = "OBD-II / NOT CONNECTED"
     internal val active get() = session != null || autoEngine != null || pendingRunClose != null || cameraTestLog != null
 
-    internal lateinit var camera: InstaCamera
+    private lateinit var insta: InstaCamera
+    private lateinit var goPro: GoProCamera
+    private lateinit var goProWifi: Hero7Wifi
+    private lateinit var goProScanner: GoProBleScanner
+    internal lateinit var camera: RecordingCamera
+        private set
+    internal val activeInsta get() = camera as? InstaCamera
     internal var phoneCamera: PhoneCamera? = null
     internal var phoneCamEnabled = false
     internal var gpsClient: GpsClient? = null
@@ -86,14 +92,18 @@ class SessionService : Service() {
     /** Fastest completed lap/run in the active session; drives the live delta. */
     internal var bestLapSeconds: Double? = null
     internal var pendingRunClose: SessionLog? = null
-    private var runTimingSink: InstaCamera.TimingSink? = null
+    private var runTimingSink: CameraTimingSink? = null
     internal var cameraArbiter: CameraReconciler? = null
     private val finalization = RecordingFinalization()
     internal var cameraStopUnconfirmed = false
         private set(value) {
+            val edit = getSharedPreferences("camera_recovery", MODE_PRIVATE).edit()
+            if (value && !field && ::camera.isInitialized) {
+                edit.putBoolean("gopro", camera === goPro)
+                edit.putString("gopro_id", if (camera === goPro) goPro.cameraId else null)
+            }
             field = value
-            getSharedPreferences("camera_recovery", MODE_PRIVATE).edit()
-                .putBoolean("stop_unconfirmed", value).apply()
+            edit.putBoolean("stop_unconfirmed", value).apply()
         }
     internal var cameraTestLog: SessionLog? = null
         private set
@@ -113,20 +123,28 @@ class SessionService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Recording", NotificationManager.IMPORTANCE_LOW)
         )
-        camera = InstaCamera(application, ::cameraChanged)
-        camera.diagnosticSink = { value, phase ->
+        insta = InstaCamera(application) { if (camera === insta) cameraChanged(it) }
+        goProScanner = GoProBleScanner(application)
+        goProWifi = Hero7Wifi(getSystemService(ConnectivityManager::class.java))
+        goPro = GoProCamera(goProWifi::client) {
+            if (camera === goPro) cameraChanged(it)
+        }
+        camera = insta
+        insta.diagnosticSink = { value, phase ->
             (session ?: pendingRunClose)?.cameraDiagnostic(value, phase)
             cameraTestLog?.cameraDiagnostic(value, phase)
         }
-        camera.events = { line ->
+        insta.events = { line ->
             (session ?: pendingRunClose)?.event("camera", line)
             cameraTestLog?.event("camera", line)
             if (cameraTestLog != null) testLine(line)
         }
-        camera.traceTiming = InstaCamera.TimingSink { action, before, after, failure, detail ->
+        insta.traceTiming = CameraTimingSink { action, before, after, failure, detail ->
             cameraTestLog?.camera(action, before, after, failure, detail)
         }
-        camera.gpsProvider = {
+        goPro.events = insta.events
+        goPro.traceTiming = insta.traceTiming
+        insta.gpsProvider = {
             freshFix()?.let { fix ->
                 com.arashivision.sdk.camera.api.param.gps.GpsInfo(
                     fix.latitude, fix.longitude, fix.altitudeMeters ?: 0.0, System.currentTimeMillis())
@@ -136,7 +154,7 @@ class SessionService : Service() {
             maybeFinalizeRunLog()
             changed()
         }.apply {
-            timing = InstaCamera.TimingSink { action, before, after, failure, detail ->
+            timing = CameraTimingSink { action, before, after, failure, detail ->
                 (session ?: pendingRunClose)?.camera(action, before, after, failure, detail)
             }
             events = { line -> (session ?: pendingRunClose)?.event("phonecam", line) }
@@ -279,11 +297,11 @@ class SessionService : Service() {
         // captured against this log.
         if (!beginForeground()) return
         val opened = openSessionLog() ?: run { releaseIfIdle(); return }
-        val sink = InstaCamera.TimingSink(opened::camera)
+        val sink = CameraTimingSink(opened::camera)
         runTimingSink = sink
         camera.timing = sink
         runUsesCamera = camera.state.connected
-        camera.clock = { before, after, mediaTime, phase -> opened.cameraClock(before, after, mediaTime, phase) }
+        activeInsta?.clock = { before, after, mediaTime, phase -> opened.cameraClock(before, after, mediaTime, phase) }
         startGnssClockFor(opened)
         startPhoneCapture(opened)
         if (camera.state.connected && !camera.state.recording) {
@@ -301,7 +319,7 @@ class SessionService : Service() {
             return null
         }
         session = log
-        camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
+        activeInsta?.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
         renderLog()
         return log
@@ -603,11 +621,11 @@ class SessionService : Service() {
                 val root = java.io.File(getExternalFilesDir(null) ?: filesDir, "camera-tests")
                 cameraTestLog = SessionLog.start(root, sessionMetadata() + ("track" to "camera-test"))
                 val log = cameraTestLog!!
-                camera.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
+                activeInsta?.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
                 lastCameraTestPath = cameraTestLog!!.dir.absolutePath
                 testEnding = false
-                if (!camera.state.recording && !camera.state.busy) camera.configureTest(InstaCamera.TestOptions())
-                cameraTestLog?.event("test", "opened; options=${camera.testOptions ?: "production (camera already active)"}")
+                if (!camera.state.recording && !camera.state.busy) activeInsta?.configureTest(InstaCamera.TestOptions())
+                cameraTestLog?.event("test", "opened; ${cameraTestProfile()}")
             }
             testLine("request=$requestId command=$command $argument")
             cameraTestLog?.event("test", "request=$requestId command=$command $argument")
@@ -627,12 +645,39 @@ class SessionService : Service() {
                     else arbiter().want(false)
                 }
                 "retry" -> testLine(if (arbiter().retry()) "Retry requested" else "No failed idle command to retry")
-                "scan" -> camera.scan { devices -> devices.forEach {
+                "gopro" -> connectGoPro()
+                "gopro-pull" -> {
+                    val dest = cameraTestLog?.dir ?: lastCameraTestPath?.let { java.io.File(it) }
+                        ?: java.io.File(getExternalFilesDir(null) ?: filesDir, "camera-tests/pull")
+                    kotlin.concurrent.thread(name = "gopro-pull") {
+                        val result = runCatching { goProWifi.pullLatestClip(dest) }
+                        handler.post {
+                            result.onSuccess { file ->
+                                testLine("PULLED ${file.absolutePath} (${file.length()} bytes)")
+                            }.onFailure { err ->
+                                testLine("PULL FAILED: ${err.message}")
+                            }
+                        }
+                    }
+                }
+                "gopro-scan" -> scanGoPro { devices ->
+                    if (devices.isEmpty()) {
+                        val line = "found 0 GoPro cameras"
+                        testLine(line)
+                        cameraTestLog?.event("test", line)
+                    } else devices.forEach {
+                        val line = "found gopro name=${it.name} address=${it.address} bonded=${it.bonded}"
+                        testLine(line)
+                        cameraTestLog?.event("test", line)
+                    }
+                }
+                "gopro-ble" -> connectGoProBle(goProScanner.singleOrAddress(argument))
+                "scan" -> selectInsta().scan { devices -> devices.forEach {
                     val line = "found name=${it.name} address=${it.address}"
                     testLine(line)
                     cameraTestLog?.event("test", line)
                 } }
-                "connect" -> camera.connect(argument)
+                "connect" -> selectInsta().connect(argument)
                 "wifi" -> switchCameraToWifi()
                 "ble" -> {
                     check(!camera.state.busy && !camera.state.recording) { "Stop before changing transport" }
@@ -642,9 +687,10 @@ class SessionService : Service() {
                 }
                 "minimal", "production", "gps", "preview", "clocks", "poll", "no-poll" -> {
                     check(!camera.state.busy && !camera.state.recording && cameraArbiter?.inFlight != true) { "Stop before changing test options" }
+                    check(camera === insta) { "These SDK options apply to Insta360" }
                     arbiter().want(null)
-                    val options = camera.testOptions ?: InstaCamera.TestOptions(true, true, true, true)
-                    camera.configureTest(when (command) {
+                    val options = insta.testOptions ?: InstaCamera.TestOptions(true, true, true, true)
+                    insta.configureTest(when (command) {
                         "minimal" -> InstaCamera.TestOptions()
                         "production" -> null
                         "gps" -> options.copy(gps = argument != "off")
@@ -679,12 +725,15 @@ class SessionService : Service() {
         changed()
     }
 
+    private fun cameraTestProfile() = if (camera === goPro) "HERO7 ${goPro.transport} status polling"
+        else "Insta360 options=${insta.testOptions ?: "production"}"
+
     internal fun cameraTestStatus(): String {
         val s = camera.state
         return "connected=${s.connected} transport=${if (s.wifi) "WiFi" else "BLE"} link=${if (s.linkLost) "LOST" else "ok"} " +
             "recording=${if (s.linkLost || s.captureUncertain) "UNKNOWN (last=${s.recording})" else s.recording} busy=${s.busy}\n" +
             "desired=${cameraArbiter?.desired} inFlight=${cameraArbiter?.inFlight} failed=${cameraArbiter?.failed} stopUnconfirmed=$cameraStopUnconfirmed\n" +
-            "options=${camera.testOptions ?: "production"}\n${s.status}\nlog=${lastCameraTestPath ?: "none"}"
+            "${cameraTestProfile()}\n${s.status}\nlog=${lastCameraTestPath ?: "none"}"
     }
 
     private fun maybeEndCameraTest() {
@@ -699,11 +748,13 @@ class SessionService : Service() {
         log.event("test", if (unconfirmed) "CAMERA STOP UNCONFIRMED; camera may still be recording" else "Test saved; camera idle")
         cameraStopUnconfirmed = cameraStopUnconfirmed || unconfirmed
         cameraTestLog = null
-        camera.clock = null
+        insta.clock = null
         testEnding = false
         if (!unconfirmed) cameraArbiter?.want(null)
-        if (!camera.state.recording && !camera.state.busy) camera.configureTest(null)
-        else restoreCameraOptionsAfterTest = true
+        if (activeInsta != null) {
+            if (!camera.state.recording && !camera.state.busy) insta.configureTest(null)
+            else restoreCameraOptionsAfterTest = true
+        }
         log.close()
         testLine("SAVED ${log.dir.absolutePath}; cameraStopUnconfirmed=$cameraStopUnconfirmed")
         releaseIfIdle()
@@ -778,7 +829,7 @@ class SessionService : Service() {
         session = log
         log.lapIndex = event.runIndex
         runUsesCamera = camera.state.connected
-        camera.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
+        activeInsta?.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
         log.event("autocross",
             if (lapping) "$stem recording started — lap ${event.runIndex} begins at Start/Finish"
@@ -789,12 +840,12 @@ class SessionService : Service() {
         } else {
             // Install the timing sink before issuing the start command so every
             // camera call is captured against this run's log.
-            val sink = InstaCamera.TimingSink { action, before, after, failure, detail ->
+            val sink = CameraTimingSink { action, before, after, failure, detail ->
                 log.camera(action, before, after, failure, detail)
             }
             runTimingSink = sink
             camera.timing = sink
-            camera.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
+            activeInsta?.clock = { before, after, mediaTime, phase -> log.cameraClock(before, after, mediaTime, phase) }
             arbiter().onCameraState(camera.state.busy, camera.state.recording, camera.state.controlAvailable)
             arbiter().want(true)
         }
@@ -939,7 +990,7 @@ class SessionService : Service() {
         runTimingSink = null
         if (camera.timing === sink) {
             camera.timing = null
-            camera.clock = null
+            insta.clock = null
         }
         gnssClock?.stop()
         gnssClock = null
@@ -1046,6 +1097,11 @@ class SessionService : Service() {
     }
 
     internal fun switchCameraToWifi() {
+        if (camera !== insta) {
+            message(if (camera.state.wifi) "The HERO7 is already connected over Wi-Fi."
+                else "Disconnect first, join the HERO7 Wi-Fi in Android settings, and choose GoPro HERO7 Black (Wi-Fi).")
+            return
+        }
         if (camera.state.recording || camera.state.captureUncertain || camera.state.busy) {
             message("Stop the camera before switching transport.")
             return
@@ -1055,7 +1111,7 @@ class SessionService : Service() {
             return
         }
         runCommand {
-            camera.enableCameraWifi { ssid, pwd ->
+            insta.enableCameraWifi { ssid, pwd ->
                 requestCameraNetwork(ssid, pwd)
             }
         }
@@ -1076,7 +1132,7 @@ class SessionService : Service() {
                 onMain {
                     if (wifiCallback !== this) return@onMain
                     cm.bindProcessToNetwork(network)
-                    runCommand { camera.connectOverWiFi(network.networkHandle) }
+                    runCommand { insta.connectOverWiFi(network.networkHandle) }
                 }
             }
             override fun onUnavailable() {
@@ -1086,7 +1142,7 @@ class SessionService : Service() {
                 onMain {
                     if (wifiCallback === this) {
                         cm.bindProcessToNetwork(null)
-                        camera.onWifiNetworkLost()
+                        insta.onWifiNetworkLost()
                     }
                 }
             }
@@ -1101,6 +1157,44 @@ class SessionService : Service() {
         runCatching { cm.bindProcessToNetwork(null) }
         wifiCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         wifiCallback = null
+    }
+
+    private fun selectCamera(target: RecordingCamera) {
+        check(camera === target || session == null && pendingRunClose == null) { "Finish the current recording before changing cameras" }
+        check(!camera.state.connected && !camera.state.busy && !camera.state.scanning && cameraArbiter?.inFlight != true) {
+            "Disconnect the current camera or wait for its command to finish"
+        }
+        val recovery = getSharedPreferences("camera_recovery", MODE_PRIVATE)
+        if (cameraStopUnconfirmed) {
+            check((target === goPro) == recovery.getBoolean("gopro", false)) { "Reconnect the camera whose stop is unconfirmed" }
+        }
+        cameraArbiter?.want(null)
+        camera = target
+    }
+
+    internal fun selectInsta(): InstaCamera {
+        selectCamera(insta)
+        return insta
+    }
+
+    internal fun scanGoPro(onFinished: (List<GoProDevice>) -> Unit) {
+        selectCamera(goPro)
+        goPro.scan({ done, failed -> goProScanner.scan(onFinished = done, onError = failed) }, onFinished)
+    }
+
+    internal fun connectGoProBle(address: String) {
+        selectCamera(goPro)
+        val recovery = getSharedPreferences("camera_recovery", MODE_PRIVATE)
+        goPro.connect(
+            if (cameraStopUnconfirmed) recovery.getString("gopro_id", null) else null,
+            goProScanner.connectFactory(address)
+        )
+    }
+
+    internal fun connectGoPro() {
+        selectCamera(goPro)
+        val recovery = getSharedPreferences("camera_recovery", MODE_PRIVATE)
+        goPro.connect(if (cameraStopUnconfirmed) recovery.getString("gopro_id", null) else null)
     }
 
     internal fun disconnectCamera() {
@@ -1120,7 +1214,7 @@ class SessionService : Service() {
         maybeEndCameraTest()
         if (restoreCameraOptionsAfterTest && !state.recording && !state.busy && !state.linkLost) {
             restoreCameraOptionsAfterTest = false
-            camera.configureTest(null)
+            insta.configureTest(null)
         }
         changed()
     }
@@ -1144,7 +1238,9 @@ class SessionService : Service() {
         cameraTestLog?.event("test", "Service destroyed; camera state may be unconfirmed")
         cameraTestLog?.close()
         cameraTestLog = null
-        camera.close()
+        goProScanner.stop()
+        goPro.close()
+        insta.close()
         phoneCamera?.close()
         releaseWifiJoin()
         disconnectGps()

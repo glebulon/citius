@@ -42,3 +42,27 @@ export function readCameraCalibrations(rows: Array<Record<string, string>>): Cam
   }
   return measurements;
 }
+
+/** Extract the latest `time_zone_seconds` sent by Citius in a `setLocalTime` row. */
+export function readCameraTimeZoneSeconds(
+  rows: Array<Record<string, string>>,
+): number | null {
+  let tz: number | null = null;
+  for (const row of rows) {
+    if (
+      row.source?.trim().toLowerCase() !== "camera" ||
+      row.camera_action?.trim() !== "setLocalTime" ||
+      row.camera_outcome?.trim() !== "ok"
+    )
+      continue;
+    for (const part of (row.detail ?? "").split(";")) {
+      const at = part.indexOf("=");
+      if (at < 0) continue;
+      if (part.slice(0, at).trim() === "time_zone_seconds") {
+        const v = numeric(part.slice(at + 1).trim());
+        if (v != null && Math.abs(v) <= 18 * 3600) tz = v;
+      }
+    }
+  }
+  return tz;
+}

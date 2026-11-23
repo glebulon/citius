@@ -419,7 +419,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         return page
     }
 
-    /** Equipment connections: GPS source, Insta360, phone camera, OBD adapter. */
+    /** Equipment connections: GPS source, external camera, phone camera, OBD adapter. */
     private fun buildSetupPage(): LinearLayout {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val header = LinearLayout(this).apply {
@@ -458,7 +458,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         gpsPanel.addView(gpsRate, rowHeight(23))
         gpsPanel.addView(gpsQuality, rowHeight(22))
 
-        // Insta360 camera
+        // External camera
         val cameraPanel = panelLayout()
         content.addView(cameraPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         cameraStatus = label("", 12, muted)
@@ -1744,8 +1744,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(8) })
             return button
         }
-        diagnosticCheckButton = action("CHECK CLOCK NOW") { camera.checkClock() }
-        diagnosticSetButton = action("SET CAMERA TO PHONE TIME") { camera.synchronizeClock() }
+        diagnosticCheckButton = action("CHECK CLOCK NOW") { recorder.camera.checkClock() }
+        diagnosticSetButton = action("SET CAMERA TO PHONE TIME") { recorder.camera.synchronizeClock() }
         diagnosticWifiButton = action("USE WIFI TRANSPORT") { switchCameraToWifi() }
         action("RECORDING TEST UTILITY") { startActivity(Intent(this, CameraTestActivity::class.java)) }
         if (cameraArbiter?.failed == true) action("RETRY CAMERA COMMAND") { cameraArbiter?.retry() }
@@ -1766,17 +1766,26 @@ class MainActivity : androidx.activity.ComponentActivity() {
         // Read-only clock probes are safe mid-capture; the auto-check stays
         // off while recording so opening this dialog never disturbs a run.
         if (camera.state.connected && !camera.state.busy && !camera.state.recording) {
-            runCommand { camera.checkClock() }
+            runCommand { recorder.camera.checkClock() }
         }
     }
 
     private fun updateCameraDiagnostics() {
         val target = cameraDiagnosticsText ?: return
         val state = camera.state
+        val insta = recorder.activeInsta
+        if (insta == null) {
+            diagnosticCheckButton?.isEnabled = state.connected && !state.busy
+            diagnosticSetButton?.isEnabled = state.connected && !state.busy && !state.recording && session == null && pendingRunClose == null
+            diagnosticWifiButton?.isEnabled = false
+            val transport = if (state.wifi) "Wi-Fi" else "Bluetooth"
+            target.text = "GoPro HERO7 Black ($transport)\nStatus: ${state.status}\nSync: ${state.clockStatus}\n\nPhone local time is sent on connect and before recording (1 s API, logged to camera.csv). Outdoors, Citius Align uses embedded GoPro GPMF GPS UTC and 200 Hz gyroscope motion matching."
+            return
+        }
         diagnosticCheckButton?.isEnabled = state.connected && !state.busy
         diagnosticSetButton?.isEnabled = state.connected && !state.busy && !state.recording && session == null && pendingRunClose == null
         diagnosticWifiButton?.isEnabled = state.connected && !state.busy && !state.wifi && !state.recording && !state.captureUncertain
-        val value = camera.diagnostic
+        val value = insta.diagnostic
         target.text = buildString {
             append("Camera: ${if (state.connected) "${state.name} (${if (state.wifi) "WiFi" else "BLE"})" else "not connected"}")
             if (state.recording) append("  REC")
@@ -1790,12 +1799,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 value.uncertaintyMs?.let { append(String.format(Locale.US, ", ±%.1f ms", it)) }
                 append("\n")
             }
-            val checks = camera.diagnostics.size
+            val checks = insta.diagnostics.size
             if (checks > 0) {
-                append("Checks: $checks probes · ${camera.diagnostics.count { it.status == "measured" }} measured\n")
+                append("Checks: $checks probes · ${insta.diagnostics.count { it.status == "measured" }} measured\n")
             }
-            if (camera.optionReads.isNotEmpty()) {
-                append("Clock options: ${camera.optionReads.size} reads\n")
+            if (insta.optionReads.isNotEmpty()) {
+                append("Clock options: ${insta.optionReads.size} reads\n")
             }
             append("\nEvery probe and option read is written to the session's event/clock logs; share them via EXPORT → diagnostic logs. Setting time is available only while idle.")
         }
@@ -1817,10 +1826,53 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 runCommand { recorder.disconnectCamera() }
             }
             state.scanning || state.busy -> Unit
-            else -> withPermissions(scanPermissions()) {
-                if (bluetoothAdapter() != null) runCommand { camera.scan(::chooseCamera) }
-            }
+            else -> AlertDialog.Builder(this)
+                .setTitle("Connect external camera")
+                .setItems(arrayOf(
+                    "Insta360 (Bluetooth)",
+                    "GoPro HERO7 Black (Bluetooth)",
+                    "GoPro HERO7 Black (Wi-Fi)"
+                )) { _, index ->
+                    when (index) {
+                        0 -> withPermissions(scanPermissions()) {
+                            if (bluetoothAdapter() != null) runCommand { recorder.selectInsta().scan(::chooseCamera) }
+                        }
+                        1 -> withPermissions(scanPermissions()) {
+                            if (bluetoothAdapter() != null) runCommand { recorder.scanGoPro(::chooseGoPro) }
+                        }
+                        else -> showGoProConnection()
+                    }
+                }
+                .setNegativeButton("Cancel", null).show()
         }
+    }
+
+    private fun chooseGoPro(devices: List<GoProDevice>) {
+        if (devices.isEmpty()) {
+            message("No GoPro camera found. Turn the HERO7 on with Wireless Connections enabled " +
+                "(for first-time pairing, open Preferences → Connections → Connect Device → GoPro App)" +
+                if (Build.VERSION.SDK_INT < 31) "; Android 9-11 also needs Location turned on." else ".")
+            return
+        }
+        val names = devices.map {
+            val paired = if (it.bonded) " (paired)" else ""
+            "${it.name ?: "GoPro camera"}$paired\n${it.address}"
+        }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Select GoPro HERO7 Black")
+            .setItems(names) { _, index -> runCommand { recorder.connectGoProBle(devices[index].address) } }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showGoProConnection() {
+        AlertDialog.Builder(this).setTitle("Connect HERO7 Black")
+            .setMessage("Enable wireless connections on the camera. Join its network in Android Wi-Fi settings, then return here and tap Connect. The Wi-Fi name and password are under Preferences → Connections → Camera Info.")
+            .setPositiveButton("Connect") { _, _ -> runCommand { recorder.connectGoPro() } }
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Wi-Fi settings", null).show().apply {
+                getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                    startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                }
+            }
     }
 
     private fun chooseCamera(devices: List<BleDeviceCore>) {
@@ -1831,7 +1883,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
         val names = devices.map { "${it.name ?: "Unknown camera"}\n${it.address}" }.toTypedArray()
         AlertDialog.Builder(this).setTitle("Select Insta360 camera")
-            .setItems(names) { _, index -> runCommand { camera.connect(devices[index].address) } }
+            .setItems(names) { _, index -> runCommand { recorder.selectInsta().connect(devices[index].address) } }
             .setNegativeButton("Cancel", null).show()
     }
 
@@ -1839,6 +1891,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         cameraButton.text = when {
             state.connected -> "DISCONNECT CAMERA"
             state.scanning -> "SCANNING..."
+            state.busy -> "CONNECTING..."
             else -> "CONNECT CAMERA"
         }
         val mode = if (state.linkLost) "LINK LOST" else if (state.recording) "REC" else "IDLE"

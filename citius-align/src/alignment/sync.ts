@@ -4,6 +4,32 @@ export const AHEAD =
   "Video ahead of telemetry? Increase (+) the offset to show later readings sooner.";
 export const BEHIND =
   "Video behind telemetry? Decrease (−) the offset to show earlier readings.";
+export function resolveVideoUtc(
+  log: Log | null,
+  video: VideoClock,
+  offsetSeconds?: number | null,
+): { utcMs: number | null; source: string } {
+  if (video.utcMs != null) return { utcMs: video.utcMs, source: video.source };
+  if (video.goproLocalMs != null && log?.cameraTimeZoneSeconds != null) {
+    return {
+      utcMs: video.goproLocalMs - log.cameraTimeZoneSeconds * 1000,
+      source: "GoPro local clock + session timezone estimate",
+    };
+  }
+  if (
+    video.goproLocalMs != null &&
+    log?.startUtcMs != null &&
+    offsetSeconds != null &&
+    Number.isFinite(offsetSeconds)
+  ) {
+    return {
+      utcMs: Math.round(log.startUtcMs + offsetSeconds * 1000),
+      source: "Session UTC at aligned video start",
+    };
+  }
+  return { utcMs: null, source: video.source };
+}
+
 export function suggest(log: Log, video: VideoClock): Alignment {
   let result: Alignment = {
     offset: null,
@@ -13,6 +39,7 @@ export function suggest(log: Log, video: VideoClock): Alignment {
       "No matching clock was found. Zero aligns file starts; it does not establish that they were recorded together.",
     uncertaintyMs: null,
   };
+  const mediaTrailer = video.trailer?.goproSamples ? null : video.trailer;
   if (log.embeddedOffset != null)
     result = {
       offset: log.embeddedOffset,
@@ -24,7 +51,7 @@ export function suggest(log: Log, video: VideoClock): Alignment {
     };
   else if (log.cameraProbes.length || log.events.length) {
     const sync = computeVideoSync({
-      trailer: video.trailer,
+      trailer: mediaTrailer,
       probes: log.cameraProbes,
       originElapsedNs: log.originElapsedNs,
       durationSeconds: video.duration ?? log.duration,
@@ -45,8 +72,8 @@ export function suggest(log: Log, video: VideoClock): Alignment {
         uncertaintyMs: sync.uncertaintyMs,
       };
   }
-  if (result.confidence !== 'recorded' && video.trailer && Number.isFinite(log.originElapsedNs)) {
-    const firstFrameMs = video.trailer.firstFrameUs / 1000;
+  if (result.confidence !== 'recorded' && mediaTrailer && Number.isFinite(log.originElapsedNs)) {
+    const firstFrameMs = mediaTrailer.firstFrameUs / 1000;
     const candidates = (log.cameraCalibrations ?? []).filter(sample => {
       const cameraMs = sample.phoneUtcMs + sample.cameraMinusPhoneMs;
       // A measurement must be near this video's recording span, in the same media-clock domain.
@@ -73,15 +100,28 @@ export function suggest(log: Log, video: VideoClock): Alignment {
       detail: video.motion.detail,
       uncertaintyMs: video.motion.uncertaintyMs,
     };
-  if (result.offset == null && log.startUtcMs != null && video.utcMs != null)
-    result = {
-      offset: (video.utcMs - log.startUtcMs) / 1000,
-      source: video.source,
-      confidence: "estimate",
-      detail:
-        "Estimated from file timestamps. Device clocks can differ; verify a turn, start or stop before exporting.",
-      uncertaintyMs: null,
-    };
+  if (result.offset == null && log.startUtcMs != null) {
+    const resolved = resolveVideoUtc(log, video);
+    if (resolved.utcMs != null) {
+      result = {
+        offset: (resolved.utcMs - log.startUtcMs) / 1000,
+        source: resolved.source,
+        confidence: "estimate",
+        detail:
+          "Estimated from file timestamps. Device clocks can differ; verify a turn, start or stop before exporting.",
+        uncertaintyMs: null,
+      };
+    } else if (video.goproLocalMs != null) {
+      return {
+        offset: null,
+        source: "GoPro local clock needs timezone or event match",
+        confidence: "manual",
+        detail:
+          "GoPro MP4 creation metadata uses local camera time without a timezone or GPS lock. Match a visible event manually.",
+        uncertaintyMs: null,
+      };
+    }
+  }
   if (
     result.offset != null &&
     (result.offset > log.duration ||

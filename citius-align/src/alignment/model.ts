@@ -21,6 +21,8 @@ export interface Log {
   embeddedOffset: number | null;
   cameraProbes: import("../data/session.ts").CameraProbe[];
   cameraCalibrations?: import("./cameraClock.ts").CameraClockCalibration[];
+  /** Seconds east of UTC sent with `setLocalTime`, when logged by Citius. */
+  cameraTimeZoneSeconds?: number | null;
   originElapsedNs: number;
   events: Array<{ t: number; kind: string }>;
 }
@@ -29,6 +31,8 @@ export interface VideoClock {
   source: string;
   duration: number | null;
   trailer: import("./video.ts").Trailer | null;
+  /** GoPro `mvhd.creation_time` when stored as camera local time without timezone. */
+  goproLocalMs?: number | null;
   motion?: import("./motion.ts").MotionMatch | null;
 }
 export interface Alignment {

@@ -1,7 +1,7 @@
 # Citius (Android)
 
 A single Android app for track sessions. It logs a Bluetooth GPS, controls an
-Insta360 Ace Pro, and logs OBD-II data from an ELM327 adapter. Native Kotlin,
+Insta360 Ace Pro or GoPro HERO7 Black, and logs OBD-II data from an ELM327 adapter. Native Kotlin,
 Jetpack Compose Material 3 recorder and telemetry dashboards, with themed native
 Views for equipment setup, session dialogs, and GPS gate picking.
 Package `com.citius`, minSdk 28, target/compile SDK 36.
@@ -35,10 +35,11 @@ Small colored text is adjusted for contrast against the cockpit surfaces.
   XGPS160). Rejects bad checksums, no-fix RMC, bad timestamps, and impossible
   coordinates. Shows the RMC rate and the rate of distinct sub-second GPS
   timestamps, and reports "10 Hz VERIFIED" after 3+ s at 9+ unique timestamps/s.
-- **Camera**: an Insta360 camera controlled over **BLE only** (no camera Wi-Fi)
-  through Insta360 Android SDK 2.2.6. CONNECT CAMERA scans for 10 s, then you
-  pick the camera. Recording starts and stops with the log. The camera's
-  recording state is read back every 1.5 s.
+- **External camera** starts and stops with the log or timed run. In **CONNECT CAMERA**,
+  choose **Insta360 (Bluetooth)** for the 10-second BLE scan, **GoPro HERO7 Black (Bluetooth)**
+  for direct BLE control (pair once via *Preferences → Connections → Connect Device → GoPro App*),
+  or **GoPro HERO7 Black (Wi-Fi)** after joining the camera network. Citius polls recording state
+  every 1.5 seconds.
 - **OBD-II**: a paired Bluetooth Classic ELM327 (PIN-paired). Uses automatic
   protocol selection and discovers supported Service 01 PIDs (00/20/40/...)
   from every ECU. It then polls the decodable PIDs from the
@@ -132,7 +133,7 @@ examined and exported between runs. If camera Stop cannot be confirmed within
 but staging waits for camera recovery. CAMERA STOP UNCONFIRMED persists across
 app restarts until a connected camera reports idle.
 
-Camera connections stay on BLE unless USE WIFI TRANSPORT is selected while idle.
+Insta360 connections stay on BLE unless USE WIFI TRANSPORT is selected while idle.
 Losing the camera WiFi invalidates its Android network handle; recovery tries
 BLE rather than opening sockets repeatedly on the expired handle.
 
@@ -232,6 +233,26 @@ has it. On a fresh machine, set `insta360MavenUser` / `insta360MavenPassword` in
 
 ## Use
 
+### GoPro HERO7 Black
+
+1. Power on the HERO7 with an SD card installed. Enable wireless connections in
+   **Preferences → Connections**. **Camera Info** shows its Wi-Fi name and password.
+   If the network is asleep, open **Connect Device → GoPro App** on the camera.
+2. In Citius equipment setup choose **CONNECT CAMERA → GoPro HERO7 Black (Wi-Fi)**.
+   Tap **Wi-Fi settings**, join that network, accept staying connected without internet,
+   then return to the dialog and tap **Connect**. Citius checks the camera model and
+   current capture state before showing it as connected.
+3. Start and stop a log, or stage and finish a timed run. Citius selects normal
+   video mode and waits for the camera to report encoding on Start and idle on Stop.
+   To check the setup without a run, use **DIAG → RECORDING TEST UTILITY**.
+
+The HERO7 implementation uses the [legacy Wi-Fi commands](https://github.com/KonradIT/goprowifihack/blob/master/HERO7/HERO7-Commands.md).
+The USB cable to a PC is outside the recording-control path. Command timestamps go
+into the session CSV. Frame-level GoPro video alignment, preview and external GPS
+injection are outside this first implementation.
+
+### Other equipment
+
 1. Pair the GPS and the ELM327 in Android Bluetooth settings. The app does not
    pair them. The Ace Pro is found by the app's own BLE scan.
 2. Grant Nearby devices. Android 9-11 asks for Location instead, and Location
@@ -247,8 +268,8 @@ has it. On a fresh machine, set `insta360MavenUser` / `insta360MavenPassword` in
   locked and Bluetooth equipment connected. Force-stop or process death can
   truncate a log and leave an external camera recording; automatic recovery
   has not been implemented. Swiping away the task keeps an active service.
-- One SDK-controlled camera at a time. No camera Wi-Fi, file download, or
-  frame-accurate sync.
+- One external camera at a time alongside the optional phone camera. External video
+  stays on the camera's card.
 - No automatic reconnect. Only Bluetooth Classic SPP is supported for GPS and
   OBD. Some ELM327 clones handle commands unreliably.
 - Never fabricate channels the car does not report (see `docs/ai-race-coach-plan.md`).

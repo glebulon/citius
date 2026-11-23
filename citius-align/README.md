@@ -19,10 +19,11 @@ it does not accept your files. Parsing and conversion run in a browser worker.
 1. Choose a video and Citius CSV, FIT, GPX, or `.insgps` log. Telemetry logs are
    limited to 64 MB; videos are not loaded into memory in full.
 2. Check the suggested offset and its source. Recorded camera-clock probes and
-   embedded FIT `video_time_s` take priority. For supported Insta360 files the
-   worker also matches camera gyroscope turns to GPS heading changes automatically,
-   ahead of camera-command and wall-clock estimates. A `MOTION MATCH` reports
-   correlation, agreement across separate time windows, and timing uncertainty.
+   embedded FIT `video_time_s` take priority. For supported Insta360 and GoPro
+   (`gpmd` / `GoPro MET`) files the worker also matches camera gyroscope turns
+   to GPS heading changes automatically, ahead of camera-command and wall-clock
+   estimates. A `MOTION MATCH` reports correlation, agreement across separate
+   time windows, and timing uncertainty.
 3. Pause on a recognizable turn, start, or stop. Click the matching event on the
    telemetry trace, or adjust the offset:
    - **Video ahead of telemetry → increase (+)** to show later readings sooner.
@@ -73,6 +74,10 @@ See `test/video-motion.test.ts` for the local regression.
 
 GPX/FIT need the UTC timestamp your destination editor assigns to video frame
 zero. The editable clock initially uses MP4/MOV creation metadata as an estimate.
+GoPro HERO7 MP4 `mvhd` creation metadata stores local camera time without a
+timezone; when outdoor GoPro GPMF `GPSU` (`GPSF >= 2`) is present, Citius Align
+derives true GNSS UTC for frame zero, and otherwise resolves local `mvhd` time
+using the timezone logged by Citius's `setLocalTime` event.
 Insta360 field 36 is a first-GPS timestamp and is not assumed to be frame-zero
 UTC. Field 62 selects raw IMU samples; field 42 is FlowState. Enter a different clock if your editor uses
 one. Missing clocks need manual entry; CSV needs no UTC clock.

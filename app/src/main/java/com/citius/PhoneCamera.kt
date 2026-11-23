@@ -46,7 +46,7 @@ data class PhoneCameraState(
  */
 class PhoneCamera(private val app: Context, private val onChanged: (PhoneCameraState) -> Unit) {
     /** Receives phone timestamps bracketing each recorder call; same shape as the Insta360 sink. */
-    var timing: InstaCamera.TimingSink? = null
+    var timing: CameraTimingSink? = null
     /** Human-readable camera events for the session event log. */
     var events: ((String) -> Unit)? = null
     /** Display rotation supplier (`Surface.ROTATION_*`), read when a recording starts. */
