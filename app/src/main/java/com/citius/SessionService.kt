@@ -1099,7 +1099,7 @@ class SessionService : Service() {
     internal fun switchCameraToWifi() {
         if (camera !== insta) {
             message(if (camera.state.wifi) "The HERO7 is already connected over Wi-Fi."
-                else "Disconnect first, join the HERO7 Wi-Fi in Android settings, and choose GoPro HERO7 Black (Wi-Fi).")
+                else "The HERO7 connects over Bluetooth; Wi-Fi is only in the camera test utility after joining the camera network.")
             return
         }
         if (camera.state.recording || camera.state.captureUncertain || camera.state.busy) {

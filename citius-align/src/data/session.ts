@@ -12,6 +12,7 @@ import { numeric, parseCsvObjects } from '../core/csv.ts';
 import { Series, type Sample } from '../core/series.ts';
 import { resolveUnit, toCanonical } from '../core/units.ts';
 import { isValidLatitude, isValidLongitude, normalizeDegrees } from '../core/geo.ts';
+import { readCameraTimeZoneSeconds } from '../alignment/cameraClock.ts';
 
 export interface SessionEvent {
   /** Session time in seconds. */
@@ -94,6 +95,8 @@ export class Session {
   readonly cameraProbes: CameraProbe[];
   /** The fitted phone-clock → UTC map, or null when no clock reference exists. */
   readonly clockMap: ClockMap | null;
+  /** Latest `time_zone_seconds` sent to the camera via setLocalTime, or null. */
+  readonly cameraTimeZoneSeconds: number | null;
 
   constructor(init: {
     channels: Series[];
@@ -105,6 +108,7 @@ export class Session {
     clock?: ClockInfo;
     cameraProbes?: CameraProbe[];
     clockMap?: ClockMap | null;
+    cameraTimeZoneSeconds?: number | null;
   }) {
     this.channels = new Map(init.channels.map((c) => [c.id, c]));
     this.events = init.events ?? [];
@@ -115,6 +119,7 @@ export class Session {
     this.clock = init.clock ?? { kind: 'none', points: 0 };
     this.cameraProbes = init.cameraProbes ?? [];
     this.clockMap = init.clockMap ?? null;
+    this.cameraTimeZoneSeconds = init.cameraTimeZoneSeconds ?? null;
   }
 
   /**
@@ -346,7 +351,7 @@ export function readSessionCsv(text: string, options: SessionOptions = {}): Sess
   }
   if (events.length > 0) {
     const starts = events.filter((e) => e.kind === 'startCapture').length;
-    if (starts > 1) warnings.push(`${starts} camera startCapture events; the first is used as the sync hint`);
+    if (starts > 1) warnings.push(`${starts} camera startCapture events; the nearest to the video timestamp is used as the sync hint`);
   }
 
   const channels: Series[] = [];
@@ -378,6 +383,7 @@ export function readSessionCsv(text: string, options: SessionOptions = {}): Sess
     clock,
     cameraProbes,
     clockMap,
+    cameraTimeZoneSeconds: readCameraTimeZoneSeconds(records),
   });
   if (options.noDerived) return session;
   return withDerivedChannels(session);
@@ -678,6 +684,7 @@ export function withDerivedChannels(session: Session): Session {
     clock: session.clock,
     cameraProbes: session.cameraProbes,
     clockMap: session.clockMap,
+    cameraTimeZoneSeconds: session.cameraTimeZoneSeconds,
   });
 }
 

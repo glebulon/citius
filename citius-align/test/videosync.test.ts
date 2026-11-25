@@ -92,6 +92,40 @@ describe('computeVideoSync', () => {
     assert.equal(sync.offsetSeconds, 2.5);
   });
 
+  it('picks the startCapture nearest the video timestamp when several exist', () => {
+    // One log, two clips (e.g. a camera-test or a chaptered GoPro recording):
+    // frame 0 of the second clip sits ~60 s into the session, not at the first
+    // start event.
+    const sync = computeVideoSync({
+      trailer: TRAILER,
+      probes: [],
+      originElapsedNs: 0,
+      durationSeconds: DURATION,
+      events: [
+        { t: 3.25, kind: 'startCapture' },
+        { t: 62.9, kind: 'startCapture' },
+      ],
+      frame0HintSessionSeconds: 62.4,
+    });
+    assert.equal(sync.method, 'start-event');
+    assert.equal(sync.offsetSeconds, 62.9);
+  });
+
+  it('keeps the first startCapture when no video timestamp hint exists', () => {
+    const sync = computeVideoSync({
+      trailer: TRAILER,
+      probes: [],
+      originElapsedNs: 0,
+      durationSeconds: DURATION,
+      events: [
+        { t: 3.25, kind: 'startCapture' },
+        { t: 62.9, kind: 'startCapture' },
+      ],
+    });
+    assert.equal(sync.method, 'start-event');
+    assert.equal(sync.offsetSeconds, 3.25);
+  });
+
   it('reports method none without trailer, probes, or events', () => {
     const sync = computeVideoSync({
       trailer: null,

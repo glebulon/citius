@@ -50,12 +50,23 @@ export function suggest(log: Log, video: VideoClock): Alignment {
       uncertaintyMs: null,
     };
   else if (log.cameraProbes.length || log.events.length) {
+    // Estimate where this video sits in the session so a multi-clip log (or a
+    // chaptered GoPro recording) picks the nearest start event, not the first.
+    const frame0UtcMs =
+      video.utcMs ??
+      (video.goproLocalMs != null && log.cameraTimeZoneSeconds != null
+        ? video.goproLocalMs - log.cameraTimeZoneSeconds * 1000
+        : null);
     const sync = computeVideoSync({
       trailer: mediaTrailer,
       probes: log.cameraProbes,
       originElapsedNs: log.originElapsedNs,
       durationSeconds: video.duration ?? log.duration,
       events: log.events,
+      frame0HintSessionSeconds:
+        frame0UtcMs != null && log.startUtcMs != null
+          ? (frame0UtcMs - log.startUtcMs) / 1000
+          : null,
     });
     if (sync.method !== "none")
       result = {

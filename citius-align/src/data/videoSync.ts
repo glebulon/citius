@@ -48,7 +48,37 @@ export async function resolveVideoSync(
     const { size } = await handle.stat();
     const blob = fileSliceBlob(handle, size);
     const clock = await readVideoClock(blob);
-    let cameraUtcMs = clock.utcMs ?? base.cameraUtcMs;
+    // GoPro mvhd is local time; pair it with the session's setLocalTime
+    // time_zone_seconds to recover frame-0 UTC like the web path does.
+    const pairedLocalUtcMs =
+      clock.utcMs == null &&
+      clock.goproLocalMs != null &&
+      session.cameraTimeZoneSeconds != null
+        ? clock.goproLocalMs - session.cameraTimeZoneSeconds * 1000
+        : null;
+    const estimatedUtcMs = clock.utcMs ?? pairedLocalUtcMs;
+    let result: VideoSync = {
+      ...base,
+      cameraUtcMs: estimatedUtcMs ?? base.cameraUtcMs,
+    };
+    // With several recording cycles in one log, snap the event fallback to the
+    // startCapture nearest this video's own timestamp rather than the first.
+    if (
+      result.method === "start-event" &&
+      estimatedUtcMs != null &&
+      Number.isFinite(session.startUtcMs)
+    ) {
+      result = computeVideoSync({
+        trailer,
+        probes: session.cameraProbes,
+        originElapsedNs: session.originElapsedNs,
+        durationSeconds: video.durationSeconds,
+        events: session.events,
+        frame0HintSessionSeconds: (estimatedUtcMs - session.startUtcMs) / 1000,
+      });
+      result = { ...result, cameraUtcMs: estimatedUtcMs ?? result.cameraUtcMs };
+    }
+    const cameraUtcMs = result.cameraUtcMs;
     if (clock.trailer?.goproSamples?.length) {
       const samples = await readVideoMotion(blob, clock.trailer);
       const channels = [...session.channels.values()].map((c) => ({
@@ -77,31 +107,31 @@ export async function resolveVideoSync(
       const matched = alignMotion(logView, samples);
       if (matched) {
         return {
-          ...base,
+          ...result,
           offsetSeconds: matched.offset,
           uncertaintyMs: matched.uncertaintyMs,
           cameraUtcMs,
-          warnings: [...base.warnings, matched.detail],
+          warnings: [...result.warnings, matched.detail],
         };
       }
       if (
-        base.method === "none" &&
+        result.method === "none" &&
         cameraUtcMs != null &&
         Number.isFinite(session.startUtcMs)
       ) {
         return {
-          ...base,
+          ...result,
           offsetSeconds: (cameraUtcMs - session.startUtcMs) / 1000,
           method: "start-event",
           cameraUtcMs,
           warnings: [
-            ...base.warnings,
+            ...result.warnings,
             "aligned via GoPro GPMF GPS UTC estimate",
           ],
         };
       }
     }
-    return { ...base, cameraUtcMs };
+    return result;
   } finally {
     await handle.close();
   }

@@ -1829,18 +1829,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
             else -> AlertDialog.Builder(this)
                 .setTitle("Connect external camera")
                 .setItems(arrayOf(
-                    "Insta360 (Bluetooth)",
-                    "GoPro HERO7 Black (Bluetooth)",
-                    "GoPro HERO7 Black (Wi-Fi)"
+                    "Insta360",
+                    "GoPro HERO7 Black"
                 )) { _, index ->
-                    when (index) {
-                        0 -> withPermissions(scanPermissions()) {
-                            if (bluetoothAdapter() != null) runCommand { recorder.selectInsta().scan(::chooseCamera) }
+                    withPermissions(scanPermissions()) {
+                        if (bluetoothAdapter() != null) runCommand {
+                            if (index == 0) recorder.selectInsta().scan(::chooseCamera)
+                            else recorder.scanGoPro(::chooseGoPro)
                         }
-                        1 -> withPermissions(scanPermissions()) {
-                            if (bluetoothAdapter() != null) runCommand { recorder.scanGoPro(::chooseGoPro) }
-                        }
-                        else -> showGoProConnection()
                     }
                 }
                 .setNegativeButton("Cancel", null).show()
@@ -1861,18 +1857,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         AlertDialog.Builder(this).setTitle("Select GoPro HERO7 Black")
             .setItems(names) { _, index -> runCommand { recorder.connectGoProBle(devices[index].address) } }
             .setNegativeButton("Cancel", null).show()
-    }
-
-    private fun showGoProConnection() {
-        AlertDialog.Builder(this).setTitle("Connect HERO7 Black")
-            .setMessage("Enable wireless connections on the camera. Join its network in Android Wi-Fi settings, then return here and tap Connect. The Wi-Fi name and password are under Preferences → Connections → Camera Info.")
-            .setPositiveButton("Connect") { _, _ -> runCommand { recorder.connectGoPro() } }
-            .setNegativeButton("Cancel", null)
-            .setNeutralButton("Wi-Fi settings", null).show().apply {
-                getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                    startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
-                }
-            }
     }
 
     private fun chooseCamera(devices: List<BleDeviceCore>) {

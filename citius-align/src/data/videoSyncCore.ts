@@ -31,6 +31,8 @@ export interface VideoSyncInput {
   originElapsedNs: number;
   durationSeconds: number;
   events?: ReadonlyArray<{ t: number; kind: string }>;
+  /** Session-time estimate (s) of video frame 0; picks the nearest start event. */
+  frame0HintSessionSeconds?: number | null;
 }
 
 /** µs of slack around the recording span when deciding whether a probe fits. */
@@ -56,7 +58,9 @@ export function computeVideoSync(input: VideoSyncInput): VideoSync {
   };
 
   const fallbackToEvent = (): VideoSync => {
-    const hint = input.events ? suggestStartOffset(input.events) : null;
+    const hint = input.events
+      ? suggestStartOffset(input.events, undefined, input.frame0HintSessionSeconds)
+      : null;
     if (hint) {
       warnings.push(`falling back to ${hint.from}; offset is approximate`);
       return {

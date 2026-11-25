@@ -36,10 +36,9 @@ Small colored text is adjusted for contrast against the cockpit surfaces.
   coordinates. Shows the RMC rate and the rate of distinct sub-second GPS
   timestamps, and reports "10 Hz VERIFIED" after 3+ s at 9+ unique timestamps/s.
 - **External camera** starts and stops with the log or timed run. In **CONNECT CAMERA**,
-  choose **Insta360 (Bluetooth)** for the 10-second BLE scan, **GoPro HERO7 Black (Bluetooth)**
-  for direct BLE control (pair once via *Preferences → Connections → Connect Device → GoPro App*),
-  or **GoPro HERO7 Black (Wi-Fi)** after joining the camera network. Citius polls recording state
-  every 1.5 seconds.
+  choose **Insta360** or **GoPro HERO7 Black** for the 10-second BLE scan (pair the
+  HERO7 once via *Preferences → Connections → Connect Device → GoPro App*). Citius
+  picks the right transport for each camera and polls recording state every 1.5 seconds.
 - **OBD-II**: a paired Bluetooth Classic ELM327 (PIN-paired). Uses automatic
   protocol selection and discovers supported Service 01 PIDs (00/20/40/...)
   from every ECU. It then polls the decodable PIDs from the
@@ -235,21 +234,23 @@ has it. On a fresh machine, set `insta360MavenUser` / `insta360MavenPassword` in
 
 ### GoPro HERO7 Black
 
-1. Power on the HERO7 with an SD card installed. Enable wireless connections in
-   **Preferences → Connections**. **Camera Info** shows its Wi-Fi name and password.
-   If the network is asleep, open **Connect Device → GoPro App** on the camera.
-2. In Citius equipment setup choose **CONNECT CAMERA → GoPro HERO7 Black (Wi-Fi)**.
-   Tap **Wi-Fi settings**, join that network, accept staying connected without internet,
-   then return to the dialog and tap **Connect**. Citius checks the camera model and
-   current capture state before showing it as connected.
+1. Power on the HERO7 with an SD card installed and enable wireless connections in
+   **Preferences → Connections**. For the first pairing only, open
+   **Connect Device → GoPro App** on the camera so it accepts a new Bluetooth bond.
+2. In Citius equipment setup choose **CONNECT CAMERA → GoPro HERO7 Black**, pick the
+   camera from the BLE scan, and accept the pairing prompt on first use. Citius checks
+   the camera model and serial over the GoPro BLE service before showing it as
+   connected. All recording control and clock sync then run over Bluetooth, so the
+   phone keeps its normal Wi-Fi and cellular connections.
 3. Start and stop a log, or stage and finish a timed run. Citius selects normal
    video mode and waits for the camera to report encoding on Start and idle on Stop.
    To check the setup without a run, use **DIAG → RECORDING TEST UTILITY**.
 
-The HERO7 implementation uses the [legacy Wi-Fi commands](https://github.com/KonradIT/goprowifihack/blob/master/HERO7/HERO7-Commands.md).
-The USB cable to a PC is outside the recording-control path. Command timestamps go
-into the session CSV. Frame-level GoPro video alignment, preview and external GPS
-injection are outside this first implementation.
+Wi-Fi control ([legacy Wi-Fi commands](https://github.com/KonradIT/goprowifihack/blob/master/HERO7/HERO7-Commands.md))
+remains in the test utility (`tools/camera-test.ps1 gopro`, `gopro-pull`) for
+diagnostics and pulling clips. The USB cable to a PC is outside the
+recording-control path. Command timestamps go into the session CSV. Frame-level
+GoPro video alignment lives in `citius-align` (GPMF `gpmd` gyro/IMU + GPS UTC).
 
 ### Other equipment
 

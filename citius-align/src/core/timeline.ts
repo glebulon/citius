@@ -119,10 +119,19 @@ export class VideoTimebase {
 export function suggestStartOffset(
   events: ReadonlyArray<{ t: number; kind: string }>,
   preferredKinds: readonly string[] = ['startCapture', 'start_isWorking', 'start_record'],
+  hintSessionSeconds?: number | null,
 ): { offsetSeconds: number; from: string } | null {
   for (const kind of preferredKinds) {
-    const match = events.find((e) => e.kind === kind);
-    if (match) return { offsetSeconds: match.t, from: `camera event "${kind}"` };
+    const matches = events.filter((e) => e.kind === kind);
+    if (!matches.length) continue;
+    // A session can hold several recording cycles (and GoPro chaptering splits
+    // one recording into multiple files), so when the video's own timestamp
+    // places frame 0 somewhere in the log, pick the start event nearest to it.
+    const match = hintSessionSeconds == null || !Number.isFinite(hintSessionSeconds)
+      ? matches[0]
+      : matches.reduce((a, b) =>
+          Math.abs(b.t - hintSessionSeconds) < Math.abs(a.t - hintSessionSeconds) ? b : a);
+    return { offsetSeconds: match.t, from: `camera event "${kind}"` };
   }
   return null;
 }
