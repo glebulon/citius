@@ -26,7 +26,19 @@ jobs:
         env:
           INSTA360_MAVEN_USER: ${{ secrets.INSTA360_MAVEN_USER }}
           INSTA360_MAVEN_PASSWORD: ${{ secrets.INSTA360_MAVEN_PASSWORD }}
-        run: bash gradlew :app:testDebugUnitTest --stacktrace
+        run: bash gradlew :app:testDebugUnitTest :app:jacocoTestReport --stacktrace
+
+      - name: Coverage summary
+        if: always()
+        run: python3 .github/scripts/coverage_summary.py
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: app/build/reports/jacoco/jacocoTestReport/html
+          retention-days: 30
 
       - name: Assemble debug APK
         env:

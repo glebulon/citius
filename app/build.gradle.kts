@@ -1,5 +1,8 @@
+import org.gradle.testing.jacoco.tasks.JacocoReport
+
 plugins {
     id("com.android.application")
+    jacoco
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -50,4 +53,27 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.15.1")
     testImplementation("org.mockito.kotlin:mockito-kotlin:5.4.0")
+}
+
+tasks.register<JacocoReport>("jacocoTestReport") {
+    dependsOn("testDebugUnitTest")
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+    }
+    val excludes = listOf(
+        "**/R.class", "**/R$*.class", "**/BuildConfig.*", "**/Manifest*.*",
+        "**/databinding/**", "**/BR.class"
+    )
+    val dir = layout.buildDirectory.get().asFile
+    sourceDirectories.setFrom("src/main/java")
+    classDirectories.setFrom(
+        fileTree("$dir/intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes") { exclude(excludes) },
+        fileTree("$dir/intermediates/javac/debug/compileDebugJavaWithJavac/classes") { exclude(excludes) }
+    )
+    executionData.setFrom(
+        fileTree(dir) {
+            include("outputs/unit_test_code_coverage/debugUnitTest/testDebugUnitTest.exec")
+        }
+    )
 }
