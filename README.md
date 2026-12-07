@@ -10,6 +10,9 @@ telemetry dashboards, with themed native Views for equipment setup, session
 dialogs, and GPS gate picking.
 Package `com.citius`, minSdk 28, target/compile SDK 36.
 
+## Install
+
+Download the latest signed APK from the [Releases page](../../releases) and sideload it onto your Android phone (you may need to allow installs from unknown sources). Updates install over previous versions because all releases are signed with the same key.
 ## Download
 
 When a build is published, download the APK from the [GitHub Releases page](https://github.com/glebulon/citius/releases).
