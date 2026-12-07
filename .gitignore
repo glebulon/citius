@@ -8,3 +8,12 @@ local.properties
 *.aab
 captures/
 output/
+testfiles/
+node_modules/
+other-apk/
+circutstorm_src/
+circuitstorm_src/
+jadx/
+jadx.zip
+.tmp-*/
+*.log

@@ -6,6 +6,12 @@ Jetpack Compose Material 3 recorder and telemetry dashboards, with themed native
 Views for equipment setup, session dialogs, and GPS gate picking.
 Package `com.citius`, minSdk 28, target/compile SDK 36.
 
+## Download
+
+When a build is published, download the APK from the [GitHub Releases page](https://github.com/glebulon/citius/releases).
+The project currently configures a debug build only; its APK is intended for
+testing. It is not a production-signed release build.
+
 ### Cockpit interface
 
 The launcher is the actual recorder dashboard: service-owned session timing,
@@ -56,9 +62,9 @@ Small colored text is adjusted for contrast against the cockpit surfaces.
 
 ## Session logs
 
-**START LOG** creates a session folder, keeps the screen on, and starts camera
-recording if a camera is connected. **STOP LOG** stops the camera and closes
-the files. GPS and OBD are written only while logging. Each folder is
+**START SESSION** lets you continue an existing session or start a new log,
+track-day, or autocross session. **END SESSION** stops recording and closes the
+session files. GPS and OBD are written while a session is active. Each folder is
 `Android/data/com.citius/files/sessions/<yyyyMMdd-HHmmss>/`:
 
 Manual logs and armed autocross/track-day sessions are owned by a foreground
@@ -85,9 +91,9 @@ run/log. It does not overwrite or append to the current run's MP4.
 | `clock.csv` | clock reference points: camera media-clock probes and GNSS UTC↔phone-clock pairs |
 | `events.csv` | connection and status messages from GPS, OBD, and camera |
 
-Tap **EXPORT / EMAIL** in the app header after stopping a session to share the
-unified `<session>.csv` via Android's share sheet — one file, no format
-choice: the CSV carries every channel plus the clock references the PC needs.
+Open **SESSIONS** after a session ends and choose **EXPORT** to share its files
+via Android's share sheet. The unified `<session>.csv` carries every channel
+plus the clock references the PC needs.
 Downstream formats (RaceRender CSV, GPX, synced CSV) are produced on the PC by
 the Citius Align web tool (`citius-align/`), which also needs the video file to
 compute sync.
@@ -124,7 +130,7 @@ To copy the logs to a PC:
 
 ## Camera clock diagnostics
 
-Version 0.17 separates run finalization from ending an armed session. After a
+Run finalization is separate from ending an armed session. After a
 finished run stops recording, entering staging opens the next run log and starts
 the camera again. Only END SESSION disarms the session. Closed runs can be
 examined and exported between runs. If camera Stop cannot be confirmed within
@@ -167,9 +173,9 @@ clock as the camera's displayed date/time.
 
 ## Autocross course setup
 
-**AUTOCROSS** opens a course setup dialog separate from manual **START LOG**
-(the two modes are mutually exclusive). For each of the start and finish
-gates you set:
+Choose **New autocross course...** from **START SESSION** to configure a course.
+Manual logging and timed sessions are mutually exclusive. For each of the start
+and finish gates you set:
 
 - the gate center, either from the current GPS position (requires a fix
   younger than 2 seconds) or by panning/zooming the map and tapping **SAVE**;
@@ -212,23 +218,22 @@ never bridged into inferred crossings.
 
 ## Build
 
-Requires the Android SDK and the Android Studio JBR (system Java 26 is too new).
-From this folder in `cmd`:
+Requires Android Studio (including Android SDK 36) and JDK 17. From this folder
+in a terminal:
 
 ```bat
-set "JAVA_HOME=C:\Program Files\Android\Android Studio\jbr"
-set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"
-gradlew.bat :app:testDebugUnitTest :app:assembleDebug
+gradlew.bat :app:assembleDebug
 ```
 
 The APK is `app/build/outputs/apk/debug/app-debug.apk`. Install it with
-`adb install -r` or from Android Studio.
+`adb install -r app/build/outputs/apk/debug/app-debug.apk` or from Android
+Studio. To run the unit tests, use `gradlew.bat :app:testDebugUnitTest`.
 
-The Insta360 SDK (`com.arashivision.sdk:sdk-camera:2.1.5`) comes from
-Insta360's authenticated Maven repository. This machine's Gradle cache already
-has it. On a fresh machine, set `insta360MavenUser` / `insta360MavenPassword` in
+The Insta360 SDK (`com.arashivision.sdk:sdk-camera:2.2.6`) is fetched from
+Insta360's Maven repository. If your account requires repository credentials,
+set `insta360MavenUser` / `insta360MavenPassword` in your user-level
 `~/.gradle/gradle.properties`, or set `INSTA360_MAVEN_USER` /
-`INSTA360_MAVEN_PASSWORD`. Never commit them.
+`INSTA360_MAVEN_PASSWORD` in the environment. Never commit these credentials.
 
 ## Use
 
@@ -260,8 +265,8 @@ GoPro video alignment lives in `citius-align` (GPMF `gpmd` gyro/IMU + GPS UTC).
    must be on for the BLE scan.
 3. Connect GPS, CAMERA, and OBD in any order. Turn the ignition on before OBD
    discovery. The app retries until an ECU answers.
-4. Tap **START LOG** before the session and **STOP LOG** after it, or set up
-   and arm an autocross course with **AUTOCROSS** / **END SESSION**.
+4. Tap **START SESSION**, choose a log or timed session, then tap **END SESSION**
+   when finished.
 
 ## Limits
 
