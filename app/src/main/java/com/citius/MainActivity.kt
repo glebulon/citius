@@ -603,14 +603,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val log = session
         if (log != null) {
             val seconds = (SystemClock.elapsedRealtimeNanos() - sessionStartNanos) / 1_000_000_000L
-            logStatus.text = String.format(Locale.US, "LOGGING %d:%02d:%02d  |  %s (.fit + .csv)%s",
+            logStatus.text = String.format(Locale.US, "LOGGING %d:%02d:%02d  |  %s (.csv)%s",
                 seconds / 3600, seconds / 60 % 60, seconds % 60, log.dir.name,
                 log.error?.let { "  |  $it" } ?: "")
             logStatus.setTextColor(accent)
         } else {
             logStatus.text = lastSavedSession?.let {
-                "Saved $it (.fit + .csv) — open SESSIONS to export"
-            } ?: "Not logging. START SESSION records VIRB .fit + .csv with camera start/stop."
+                "Saved $it (.csv) — open SESSIONS to export"
+            } ?: "Not logging. START SESSION records unified .csv with camera/clock references."
             logStatus.setTextColor(muted)
         }
         if (recorder.cameraStopUnconfirmed) {
