@@ -63,7 +63,10 @@ tasks.register<JacocoReport>("jacocoTestReport") {
     }
     val excludes = listOf(
         "**/R.class", "**/R$*.class", "**/BuildConfig.*", "**/Manifest*.*",
-        "**/databinding/**", "**/BR.class"
+        "**/databinding/**", "**/BR.class",
+        // Compose UI / screens: not unit-testable, would only add noise
+        "**/MainActivity*", "**/SectorAnalysisActivity*", "**/CameraTestActivity*",
+        "**/PhoneVideoGallery*", "**/PressFeedbackButton*", "**/TrackMapView*"
     )
     val dir = layout.buildDirectory.get().asFile
     sourceDirectories.setFrom("src/main/java")
