@@ -60,6 +60,8 @@ class RecordedTimeline(val lap:TelemetryLap,val reference:TelemetryLap?) {
         return a.copy(timeSeconds=mix(a.timeSeconds,b.timeSeconds),distanceMeters=d,
             position=com.citius.GeoPoint(mix(a.position.latitude,b.position.latitude),mix(a.position.longitude,b.position.longitude)),
             speedMps=channel(a.speedMps,b.speedMps),lateralG=channel(a.lateralG,b.lateralG),
-            longitudinalG=channel(a.longitudinalG,b.longitudinalG),pedalPercent=channel(a.pedalPercent,b.pedalPercent))
+            longitudinalG=channel(a.longitudinalG,b.longitudinalG),pedalPercent=channel(a.pedalPercent,b.pedalPercent),
+            rpm=channel(a.rpm,b.rpm),throttlePercent=channel(a.throttlePercent,b.throttlePercent),
+            obdSpeedMps=channel(a.obdSpeedMps,b.obdSpeedMps),gearRatio=channel(a.gearRatio,b.gearRatio))
     }
 }

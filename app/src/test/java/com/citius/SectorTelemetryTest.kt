@@ -160,4 +160,101 @@ class SectorTelemetryTest {
         assertEquals(70.0, lap.samples[1].pedalPercent!!, 1e-9) // Interpolated inside 500 ms.
         assertNull(lap.samples[2].pedalPercent) // No following sample: not extrapolated.
     }
+
+    @Test fun raceChronoFormat2ParsesEpochTimeLapMarkersAndObdChannels() {
+        val stream = javaClass.getResourceAsStream("/fixtures/racechrono-format2.csv")
+            ?: error("fixture missing")
+        val laps = SectorTelemetry.readRaceChrono(stream.reader(), "f2", "f2.csv")
+        assertEquals(1, laps.size)
+        val lap = laps.single()
+        assertTrue(lap.label.contains("Lap 1"))
+        // Pre-start rows without a lap number are dropped; the lap starts at the Start trap row.
+        assertEquals(10, lap.samples.size)
+        assertEquals(0.0, lap.samples.first().timeSeconds, 1e-9)
+        assertEquals(0.793, lap.samples.last().timeSeconds, 1e-3)
+        // Distance origin is the first lap sample's cumulative distance.
+        assertEquals(0.0, lap.samples.first().distanceMeters, 1e-9)
+        assertEquals(32.467 - 24.428, lap.samples.last().distanceMeters, 1e-6)
+        // Speed is already m/s.
+        assertEquals(8.733, lap.samples.first().speedMps!!, 1e-9)
+        // Acceleration converted from m/s2 to g and lateral sign normalized
+        // (RaceChrono negative-left sample -0.583 becomes positive-right +0.0595 g).
+        assertEquals(0.583 / 9.80665, lap.samples.first().lateralG!!, 1e-4)
+        assertEquals(4.062 / 9.80665, lap.samples.first().longitudinalG!!, 1e-4)
+        // OBD channels aligned to the same rows; empty pre-lap rows never appear.
+        assertEquals(3200.0, lap.samples.first().rpm!!, 1e-9)
+        assertEquals(12.0, lap.samples.first().pedalPercent!!, 1e-9)
+        assertEquals(15.0, lap.samples.first().throttlePercent!!, 1e-9)
+        assertNull(lap.samples.first().obdSpeedMps)
+        // Intake air temperature lands in conditions, not channels.
+        val intake = lap.conditions.channels.entries.single { it.key.contains("Intake air") }
+        assertEquals(31.0, intake.value.start, 1e-9)
+        assertEquals(32.0, intake.value.end, 1e-9)
+        assertTrue(lap.warnings.any { it.contains("format 2") })
+    }
+
+    @Test fun raceChronoFormat2EmptyObdColumnsStayAbsent() {
+        val stream = javaClass.getResourceAsStream("/fixtures/racechrono-format2.csv")
+            ?: error("fixture missing")
+        val text = stream.reader().readText()
+        // Strip every OBD value, mimicking an adapter that never answered.
+        val lines = text.lines().map { line ->
+            if (line.startsWith("1569")) {
+                val cols = line.split(",").toMutableList()
+                for (i in 22 until cols.size) cols[i] = ""
+                cols.joinToString(",")
+            } else line
+        }.joinToString("\n")
+        val lap = SectorTelemetry.readRaceChrono(java.io.StringReader(lines), "f2", "f2.csv").single()
+        assertTrue(lap.samples.all { it.rpm == null && it.pedalPercent == null && it.throttlePercent == null })
+        assertTrue(lap.conditions.channels.isEmpty())
+    }
+
+    @Test fun nativeCsvAlignsRpmThrottleSpeedAndGearRatioWithGpsFixes() {
+        val dir = temp.newFolder("channels")
+        val header = SessionLog.UNIFIED_CSV_HEADER
+        fun row(values: Map<String, Any?>) = Csv.row(header.split(",").map { values[it] })
+        fun gps(ns: Long, utc: String, lat: Double) = row(mapOf(
+            "elapsed_ns" to ns, "source" to "gps", "gps_utc" to utc,
+            "latitude" to lat, "longitude" to -71, "speed_kmh" to 36))
+        fun obd(ns: Long, channel: String, value: Any?, unit: String) = row(mapOf(
+            "elapsed_ns" to ns, "source" to "obd", "obd_channel" to channel,
+            "obd_value" to value, "obd_unit" to unit))
+        val rows = listOf(
+            obd(990_000_000L, "Engine speed", 3100, "rpm"),
+            obd(990_000_000L, "Throttle position", 40, "%"),
+            obd(990_000_000L, "Vehicle speed", 30, "km/h"),
+            obd(990_000_000L, "Gear ratio", 1.30, ""),
+            obd(990_000_000L, "Intake air temp", 31, "°C"),
+            obd(995_000_000L, "Engine speed", 99000, "rpm"), // Out of range: dropped.
+            gps(1_000_000_000L, "120000.000", 42.0),
+            obd(1_010_000_000L, "Engine speed", 3300, "rpm"),
+            obd(1_010_000_000L, "Throttle position", 60, "%"),
+            obd(1_010_000_000L, "Vehicle speed", 50, "km/h"),
+            obd(1_010_000_000L, "Gear ratio", 1.34, ""),
+            gps(1_020_000_000L, "120000.250", 42.00003),
+            obd(1_100_000_000L, "Intake air temp", 33, "°C"),
+            gps(1_500_000_000L, "120000.500", 42.00006)
+        )
+        File(dir, "${dir.name}.csv").writeText(header + "\n" + rows.joinToString("\n"))
+
+        val lap = SectorTelemetry.readSession(dir).single()
+        assertEquals(3, lap.samples.size)
+        // First fix is halfway between the paired OBD samples; the out-of-range
+        // rpm row never enters the interpolation.
+        assertEquals(3200.0, lap.samples[0].rpm!!, 1e-6)
+        assertEquals(50.0, lap.samples[0].throttlePercent!!, 1e-9)
+        assertEquals(40.0 / 3.6, lap.samples[0].obdSpeedMps!!, 1e-9)
+        assertEquals(1.32, lap.samples[0].gearRatio!!, 1e-9)
+        // Later fixes have no following sample within 500 ms: channels absent,
+        // never extrapolated.
+        assertNull(lap.samples[1].rpm)
+        assertNull(lap.samples[1].throttlePercent)
+        assertNull(lap.samples[2].rpm)
+        // Slow channels summarize start/end/max across the lap.
+        val intake = lap.conditions.channel(*LapConditions.INTAKE_AIR)!!
+        assertEquals(31.0, intake.start, 1e-9)
+        assertEquals(33.0, intake.end, 1e-9)
+        assertEquals(33.0, intake.max, 1e-9)
+    }
 }

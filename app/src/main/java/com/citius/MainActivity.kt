@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -120,6 +121,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private lateinit var cameraLights: TextView
     private lateinit var gpsButton: Button
     private lateinit var cameraButton: Button
+    private lateinit var carStatus: TextView
+    private lateinit var coachStatusText: TextView
+    private lateinit var coachDownloadButton: Button
+    private lateinit var coachAiButton: Button
     private lateinit var obdButton: Button
     private lateinit var phoneButton: Button
     private lateinit var gpsStatus: TextView
@@ -239,7 +244,279 @@ class MainActivity : androidx.activity.ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (CockpitStyle(this).dark != cockpit.dark) recreate()
+        maybeOfferModelDownload()
     }
+
+    // ---------- AI coach: download prompt, settings, car profiles ----------
+
+    private var downloadReceiver: android.content.BroadcastReceiver? = null
+    private var downloadPromptShown = false
+
+    /**
+     * Offers the model download once per launch when the phone can run a
+     * model, nothing is installed or downloading, no session is active, and
+     * the user has not tapped "don't ask again".
+     */
+    private fun maybeOfferModelDownload() {
+        if (downloadPromptShown || !screenBuilt) return
+        if (recorder.active || session != null || autoEngine != null) return
+        if (CoachRuntime.dontAsk(this) || !CoachRuntime.aiEnabled(this)) return
+        val tier = CoachRuntime.resolveTier(this)
+        if (!tier.hasModel) return
+        if (CoachRuntime.modelReady(this)) return
+        val root = getExternalFilesDir(null) ?: return
+        if (ModelStore.downloadState(root) != null) return
+        ModelStore.cleanStale(root, downloadInProgress = false)
+        downloadPromptShown = true
+        val sel = CoachRuntime.selection(this)
+        val model = sel.model ?: return
+        val sizeGb = "%.1f GB".format(model.sizeBytes / (1024.0 * 1024 * 1024))
+        val freeGb = "%.1f GB".format(CoachRuntime.capability(this).freeStorageBytes / (1024.0 * 1024 * 1024))
+        val mobileCheck = android.widget.CheckBox(this).apply {
+            text = "Allow mobile data"
+            isChecked = CoachRuntime.mobileData(this@MainActivity)
+            setTextColor(cream)
+        }
+        val promptBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "${model.displayName}, $sizeGb, free space $freeGb. " +
+                    "Downloads in the background over Wi-Fi; you can keep using the app. " +
+                    "The coach analyzes your runs on the phone — nothing leaves the device. " +
+                    "Rule-based tips work either way."
+                setTextColor(cream)
+                textSize = 13f
+            })
+            addView(mobileCheck)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Download the AI coach model?")
+            .setView(promptBox)
+            .setPositiveButton("DOWNLOAD") { _, _ ->
+                CoachRuntime.setMobileData(this, mobileCheck.isChecked)
+                startModelDownload(model)
+            }
+            .setNegativeButton("NOT NOW", null)
+            .setNeutralButton("DON'T ASK AGAIN") { _, _ -> CoachRuntime.setDontAsk(this, true) }
+            .show()
+    }
+
+    private fun startModelDownload(model: ModelCatalog.Model) {
+        ModelDownloader.start(this, model, CoachRuntime.mobileData(this))
+        registerDownloadReceiver()
+        renderCoachPanel()
+        message("Download started. It continues if you close Citius; a system notification shows progress.")
+    }
+
+    private fun registerDownloadReceiver() {
+        if (downloadReceiver != null) return
+        val (receiver, filter) = ModelDownloader.completionReceiver { id ->
+            thread(name = "model-verify") {
+                val result = ModelDownloader.onCompletion(this, id)
+                runOnUiThread {
+                    when (result) {
+                        ModelDownloader.Completion.INSTALLED ->
+                            message("Model installed. The coach will use it on the analysis screen.")
+                        ModelDownloader.Completion.CORRUPT ->
+                            message("The model download was corrupted and has been deleted. Please retry on Wi-Fi.")
+                        ModelDownloader.Completion.FAILED ->
+                            message("The model download failed. You can retry from the equipment setup page.")
+                        ModelDownloader.Completion.IRRELEVANT -> {}
+                    }
+                    renderCoachPanel()
+                }
+            }
+        }
+        downloadReceiver = receiver
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, filter)
+    }
+
+    private fun coachDownloadClicked() {
+        val root = getExternalFilesDir(null) ?: return
+        val state = ModelStore.downloadState(root)
+        if (state != null) {
+            AlertDialog.Builder(this)
+                .setTitle("Cancel the model download?")
+                .setPositiveButton("CANCEL DOWNLOAD") { _, _ -> ModelDownloader.cancel(this); renderCoachPanel() }
+                .setNegativeButton("KEEP", null)
+                .show()
+            return
+        }
+        val tier = CoachRuntime.resolveTier(this)
+        val model = TierSelector.modelFor(tier) ?: run {
+            message("This phone runs rule-based tips; no model to download.")
+            return
+        }
+        if (CoachRuntime.modelReady(this)) {
+            AlertDialog.Builder(this)
+                .setTitle("Delete the installed model?")
+                .setMessage("Frees the storage; the coach falls back to rule-based tips.")
+                .setPositiveButton("DELETE") { _, _ ->
+                    CoachRuntime.closeModel()
+                    ModelStore.deleteInstalled(root)
+                    renderCoachPanel()
+                }
+                .setNegativeButton("KEEP", null)
+                .show()
+            return
+        }
+        startModelDownload(model)
+    }
+
+    private fun renderCoachPanel() {
+        if (!screenBuilt) return
+        val tier = CoachRuntime.resolveTier(this)
+        coachAiButton.text = if (CoachRuntime.aiEnabled(this)) "AI ON" else "AI OFF"
+        val root = getExternalFilesDir(null)
+        val downloading = root?.let { ModelStore.downloadState(it) } != null
+        coachStatusText.text = when {
+            !CoachRuntime.aiEnabled(this) -> "AI COACH / OFF — rule-based tips still show"
+            downloading -> "AI COACH / DOWNLOADING MODEL"
+            CoachRuntime.modelReady(this) -> "AI COACH / ${tier.name} READY (${TierSelector.modelFor(tier)?.displayName ?: ""})"
+            tier.hasModel -> "AI COACH / ${tier.name} — MODEL NOT DOWNLOADED"
+            else -> "AI COACH / RULE-BASED — " + CoachRuntime.selection(this).reason.take(60)
+        }
+        coachDownloadButton.text = when {
+            downloading -> "CANCEL"
+            CoachRuntime.modelReady(this) -> "DELETE"
+            tier.hasModel -> "GET MODEL"
+            else -> "GET MODEL"
+        }
+        coachDownloadButton.isEnabled = tier.hasModel || downloading || CoachRuntime.modelReady(this)
+    }
+
+    private fun renderCarStatus() {
+        if (!screenBuilt) return
+        val active = getSharedPreferences("cars", MODE_PRIVATE).getString("active", null)
+        carStatus.text = if (active != null) "CAR / $active" else "CAR / NONE — pick or create one"
+    }
+
+    /** Car list: choose the active car, edit, or create. */
+    private fun showCarsDialog() {
+        val root = getExternalFilesDir(null) ?: filesDir
+        val cars = CarStore.list(root)
+        val prefs = getSharedPreferences("cars", MODE_PRIVATE)
+        val active = prefs.getString("active", null)
+        val names = cars.map { it.name + if (it.name == active) "  (active)" else "" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Cars")
+            .setItems(names) { _, index -> showCarEditor(cars[index]) }
+            .setPositiveButton("NEW CAR") { _, _ -> showCarEditor(null) }
+            .setNeutralButton(if (active != null) "CLEAR ACTIVE" else "CLOSE") { _, _ ->
+                if (active != null) prefs.edit().remove("active").apply()
+                renderCarStatus()
+            }
+            .setNegativeButton("CLOSE", null)
+            .show()
+    }
+
+    /**
+     * Compact profile editor: name, drivetrain, transmission, tire category,
+     * and one row per adjustable (enable checkbox + current value). The full
+     * setup state still lives in setup.csv per session; this edits the
+     * profile baseline and which parts exist on the car.
+     */
+    private fun showCarEditor(existing: CarStore.Car?) {
+        val root = getExternalFilesDir(null) ?: filesDir
+        val profile = existing?.profile ?: CarProfile(name = "")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+        val nameEdit = android.widget.EditText(this).apply {
+            setText(profile.name)
+            hint = "Car name (e.g. 2001 Miata)"
+        }
+        box.addView(nameEdit)
+        val drivetrains = Drivetrain.values()
+        var drivetrain = profile.drivetrain
+        val driveButton = actionButton("DRIVE: ${drivetrain.name}")
+        driveButton.setOnClickListener {
+            drivetrain = drivetrains[(drivetrain.ordinal + 1) % drivetrains.size]
+            driveButton.text = "DRIVE: ${drivetrain.name}"
+        }
+        val transmissions = Transmission.values()
+        var transmission = profile.transmission
+        val transButton = actionButton("TRANS: ${transmission.name}")
+        transButton.setOnClickListener {
+            transmission = transmissions[(transmission.ordinal + 1) % transmissions.size]
+            transButton.text = "TRANS: ${transmission.name}"
+        }
+        val tires = TireCategory.values()
+        var tireCategory = profile.tireCategory
+        val tireButton = actionButton("TIRES: ${tireCategory.name}")
+        tireButton.setOnClickListener {
+            tireCategory = tires[(tireCategory.ordinal + 1) % tires.size]
+            tireButton.text = "TIRES: ${tireCategory.name}"
+        }
+        val toggleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        toggleRow.addView(driveButton, LinearLayout.LayoutParams(0, -2, 1f))
+        toggleRow.addView(transButton, LinearLayout.LayoutParams(0, -2, 1f))
+        toggleRow.addView(tireButton, LinearLayout.LayoutParams(0, -2, 1f))
+        box.addView(toggleRow)
+
+        // Adjustable rows: checkbox + name + value field. Values edited here
+        // become the profile baseline; the per-session log tracks changes.
+        data class Row(val adj: Adjustable, val check: android.widget.CheckBox,
+                       val value: android.widget.EditText)
+        val rows = profile.adjustables.map { adj ->
+            val rowBox = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val check = android.widget.CheckBox(this).apply { isChecked = adj.enabled }
+            rowBox.addView(check)
+            rowBox.addView(label(adj.displayName + " (${adj.unit})", 11, cream),
+                LinearLayout.LayoutParams(0, -1, 1f))
+            val value = android.widget.EditText(this).apply {
+                setText(adj.value?.toString()?.removeSuffix(".0") ?: "")
+                hint = adj.baseline?.toString()?.removeSuffix(".0") ?: "--"
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                    android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                    android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+            }
+            rowBox.addView(value, LinearLayout.LayoutParams(dp(72), -2))
+            box.addView(rowBox)
+            Row(adj, check, value)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "New car" else "Edit " + existing.name)
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("SAVE") { _, _ ->
+                val name = nameEdit.text.toString().trim()
+                if (name.isEmpty()) { message("Enter a car name."); return@setPositiveButton }
+                val adjustables = rows.map { row ->
+                    val parsed = row.value.text.toString().toDoubleOrNull()
+                    row.adj.copy(enabled = row.check.isChecked,
+                        baseline = parsed ?: row.adj.baseline,
+                        current = null)
+                }
+                val updated = profile.copy(name = name, drivetrain = drivetrain,
+                    transmission = transmission, tireCategory = tireCategory,
+                    adjustables = adjustables)
+                val saved = if (existing != null && existing.name == name) {
+                    CarStore.update(existing, updated)
+                } else {
+                    existing?.let { CarStore.delete(it) }
+                    CarStore.save(root, updated)
+                }
+                // The first saved car becomes active automatically.
+                val prefs = getSharedPreferences("cars", MODE_PRIVATE)
+                if (prefs.getString("active", null) == null) {
+                    prefs.edit().putString("active", saved.name).apply()
+                }
+                renderCarStatus()
+                message(saved.name + " saved." +
+                    if (getSharedPreferences("cars", MODE_PRIVATE).getString("active", null) == saved.name)
+                        " It is the active car." else "")
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -295,6 +572,112 @@ class MainActivity : androidx.activity.ComponentActivity() {
         renderLog()
         renderAuto()
         if (autoEngine?.course !== renderedServiceCourse) updateMapCourse()
+        trackRunCloseForFeedback()
+    }
+
+    // ---------- Post-run feedback ----------
+
+    private var lastActiveSessionDir: File? = null
+    private var feedbackShownFor: File? = null
+    private var feedbackOpen = false
+
+    /**
+     * Watches the session lifecycle: when the active or finalizing session
+     * dir disappears, that session just closed — offer the quick feedback
+     * sheet once, only for autocross sessions and only when the car is
+     * stopped (or the GPS says nothing).
+     */
+    private fun trackRunCloseForFeedback() {
+        val current = session?.dir ?: pendingRunClose?.dir
+        if (current != null) {
+            lastActiveSessionDir = current
+            return
+        }
+        val closed = lastActiveSessionDir ?: return
+        lastActiveSessionDir = null
+        if (feedbackShownFor == closed || feedbackOpen) return
+        if (!SessionStore.info(closed).isAutocross) return
+        val speedKmh = lastFix?.speedKmh
+        if (speedKmh != null && speedKmh > 2.0) return  // still moving; never pop up while driving
+        feedbackShownFor = closed
+        showRunFeedback(closed)
+    }
+
+    /** Quick post-run sheet: balance per corner phase, grip trend, hot pressures, note. */
+    private fun showRunFeedback(dir: File) {
+        val records = AutocrossSession.load(dir).runRecords()
+        val run = records.maxOfOrNull { it.index } ?: return
+        feedbackOpen = true
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+        box.addView(label("Run $run — how did the car feel?", 13, cream, true), rowHeight(32))
+
+        val phases = listOf("entry", "mid", "exit")
+        val states = listOf("neutral", "understeer", "oversteer")
+        val phaseButtons = phases.map { phase ->
+            var stateIndex = -1  // unset
+            val button = actionButton("${phase.uppercase()}: —")
+            button.setOnClickListener {
+                stateIndex = (stateIndex + 1) % states.size
+                button.text = "${phase.uppercase()}: ${states[stateIndex].uppercase()}"
+            }
+            box.addView(button, rowHeight(44))
+            phase to { if (stateIndex >= 0) states[stateIndex] else null }
+        }
+        val gripStates = listOf("ok", "falling", "better")
+        var gripIndex = -1
+        val gripButton = actionButton("GRIP: —")
+        gripButton.setOnClickListener {
+            gripIndex = (gripIndex + 1) % gripStates.size
+            gripButton.text = "GRIP: ${gripStates[gripIndex].uppercase()}"
+        }
+        box.addView(gripButton, rowHeight(44))
+
+        box.addView(label("Hot pressures after the run (psi, optional)", 11, muted), rowHeight(24))
+        val pressureRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val pressureFields = listOf("LF", "RF", "LR", "RR").map { corner ->
+            android.widget.EditText(this).apply {
+                hint = corner
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                    android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            }.also { pressureRow.addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
+        }
+        box.addView(pressureRow)
+        val note = android.widget.EditText(this).apply { hint = "Note (cones, spin, traffic…)" }
+        box.addView(note)
+
+        AlertDialog.Builder(this)
+            .setTitle("Run feedback")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("SAVE") { _, _ ->
+                val entries = mutableListOf<SetupLog.Entry>()
+                phases.forEachIndexed { i, phase ->
+                    phaseButtons[i].second()?.let { value ->
+                        entries += SetupLog.Entry(run, SetupLog.Kind.FEEDBACK, "balance_$phase", value)
+                    }
+                }
+                if (gripIndex >= 0) entries += SetupLog.Entry(run, SetupLog.Kind.FEEDBACK,
+                    "grip", gripStates[gripIndex])
+                val corners = listOf("lf", "rf", "lr", "rr")
+                pressureFields.forEachIndexed { i, field ->
+                    field.text.toString().toDoubleOrNull()?.let { psi ->
+                        entries += SetupLog.Entry(run, SetupLog.Kind.HOT_PRESSURE, "hot_pressure_${corners[i]}",
+                            psi.toString(), "psi")
+                    }
+                }
+                val noteText = note.text.toString().trim()
+                if (noteText.isNotEmpty()) entries += SetupLog.Entry(run, SetupLog.Kind.ANNOTATION,
+                    "note", noteText)
+                if (entries.isNotEmpty()) {
+                    SetupLog.append(SetupLog.file(dir), entries)
+                    message("Feedback for run $run saved; the coach uses it in the analysis.")
+                }
+            }
+            .setNegativeButton("SKIP", null)
+            .setOnDismissListener { feedbackOpen = false }
+            .show()
     }
 
     private fun withRecordingPermissions(action: () -> Unit) {
@@ -518,6 +901,70 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
         obdPanel.addView(obdRow, rowHeight(40))
         obdPanel.addView(obdValues, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        val coachingToggle = android.widget.CheckBox(this).apply {
+            text = "Coaching PID set (faster RPM/throttle for the coach)"
+            isChecked = getSharedPreferences("obd", MODE_PRIVATE).getBoolean("coaching_pids", true)
+            setTextColor(muted)
+            textSize = 11f
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences("obd", MODE_PRIVATE).edit().putBoolean("coaching_pids", checked).apply()
+            }
+        }
+        obdPanel.addView(coachingToggle, rowHeight(30))
+
+        // Cars: the active car's setup state and adjustables feed the coach.
+        val carsPanel = panelLayout()
+        content.addView(carsPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val carRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        carStatus = label("CAR / NONE", 12, muted)
+        carRow.addView(carStatus, LinearLayout.LayoutParams(0, -1, 1f))
+        carRow.addView(actionButton("MANAGE").apply { setOnClickListener { showCarsDialog() } },
+            LinearLayout.LayoutParams(dp(96), dp(32)))
+        carsPanel.addView(carRow, rowHeight(40))
+        carsPanel.addView(label("The active car's adjustable parts feed setup advice into session analysis.",
+            11, muted), rowHeight(22))
+
+        // AI coach: tier, model download state, and the AI on/off switch.
+        val coachPanel = panelLayout()
+        content.addView(coachPanel, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val coachRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        coachStatusText = label("AI COACH", 12, muted)
+        coachStatusText.setOnClickListener {
+            val order = listOf(null, Tier.C, Tier.D)
+            val current = CoachRuntime.tierOverride(this)
+            val next = order[(order.indexOf(current) + 1) % order.size]
+            CoachRuntime.setTierOverride(this, next)
+            CoachRuntime.closeModel()
+            renderCoachPanel()
+            message(when (next) {
+                Tier.C -> "Coach tier override: smaller model (Qwen3 1.7B)."
+                Tier.D -> "Coach tier override: rule-based tips only."
+                else -> "Coach tier override cleared; the phone's tier is used."
+            })
+        }
+        coachRow.addView(coachStatusText, LinearLayout.LayoutParams(0, -1, 1f))
+        coachAiButton = actionButton("AI ON")
+        coachAiButton.setOnClickListener {
+            CoachRuntime.setAiEnabled(this, !CoachRuntime.aiEnabled(this))
+            renderCoachPanel()
+        }
+        coachRow.addView(coachAiButton, LinearLayout.LayoutParams(dp(80), dp(32)))
+        coachDownloadButton = actionButton("GET MODEL")
+        coachDownloadButton.setOnClickListener { coachDownloadClicked() }
+        coachRow.addView(coachDownloadButton, LinearLayout.LayoutParams(dp(110), dp(32)).apply {
+            leftMargin = dp(6)
+        })
+        coachPanel.addView(coachRow, rowHeight(40))
+        coachPanel.addView(label("On-device analysis of your runs; downloads once over Wi-Fi. Rule-based tips work without it.",
+            11, muted), rowHeight(22))
+        renderCarStatus()
+        renderCoachPanel()
         return page
     }
 
@@ -733,7 +1180,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         val info = SessionStore.info(dir)
         if (info.isAutocross) {
-            val runCsvs = info.shareable.filter { it.name.endsWith(".csv") }
+            val setupLog = SetupLog.file(dir).takeIf { it.isFile }
+            val runCsvs = info.shareable.filter { it.name.endsWith(".csv") } + listOfNotNull(setupLog)
             if (runCsvs.isNotEmpty()) {
                 actions += "Share session CSVs (.ZIP, ${runCsvs.size} files)" to {
                     shareSessionZip(dir, runCsvs, suffix = "csv", emailOnly = false, title = info.title)
@@ -754,7 +1202,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
             // The unified CSV carries every channel plus the clock references
             // the PC overlay needs to sync video; clock.csv rides along as the
             // human-readable copy of those probe rows.
-            val files = listOfNotNull(csv, File(dir, "clock.csv").takeIf { it.isFile })
+            val files = listOfNotNull(csv, File(dir, "clock.csv").takeIf { it.isFile },
+                SetupLog.file(dir).takeIf { it.isFile })
             actions += "Share session CSV + clock (.ZIP)" to {
                 shareSessionZip(dir, files, suffix = "csv", emailOnly = false, title = info.title)
             }

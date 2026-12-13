@@ -4,6 +4,7 @@
 
 - Build/test from `cmd`: set `JAVA_HOME=C:\Program Files\Android\Android Studio\jbr` and
   `ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk`, then `gradlew.bat :app:testDebugUnitTest :app:assembleDebug`.
+- adb is at `%LOCALAPPDATA%/Android/Sdk/platform-tools/adb.exe` (not on PATH). When calling adb from git-bash, write remote paths as `//sdcard/...` — MSYS rewrites `/sdcard/...` into a bogus Windows path otherwise.
 - Single native Kotlin app (`com.citius`), Compose Material 3 for the recorder dashboard
   and recorded-session analysis, with themed Views for equipment, dialogs, and map picking.
   Keep protocol logic
@@ -73,3 +74,27 @@ Observed example `1792967004070.insgps`:
 - Raw positions form discrete plateaus; a generated GPX may interpolate/smooth between those raw positions while retaining timestamps for every other raw sample.
 
 Do not confuse the last decoded field with a reliable altitude without validating it on real recordings: the SDK calls it `geoidUndulation`, while generated GPX `<ele>` values may be derived or smoothed differently.
+
+## AI race coach (implemented)
+
+The on-device coach lives in `app/src/main/java/com/citius/`, JVM-testable except the thin
+Android glue. Pipeline: `CoachFacts` (cross-run fact engine) -> `CoachRules` (candidates) ->
+`CoachPack` (token-budgeted pack, values pre-formatted in display units) -> model picks and
+phrases -> `CoachValidator` (rejects invented numbers/parts; per-card template fallback) ->
+`CoachOrchestrator` (one retry, cache signature) -> `CoachStore` (`coach-report.json` /
+`coach-chat.json` in the session folder).
+
+Key invariants:
+
+- The model never types measured numbers; it writes `{F#}` placeholders expanded by the
+  validator. Keep this rule in any prompt edit; `CoachPromptsTest` snapshots the rules.
+- Missing channels stay missing: gear/ pedal/brake facts exist only when OBD data supports them.
+- `CarStore.list(root)` takes the *parent* root (it appends `cars/` itself). Same for
+  `ModelStore` with `models/`.
+- LiteRT-LM (`com.google.ai.edge.litertlm:litertlm-android`) requires Kotlin 2.4.x metadata;
+  the project is on Kotlin 2.4.20 because of it. kotlinx.serialization is pinned to 1.9.0
+  (1.12 needs a newer Kotlin than AGP's embedded compiler supports — verify before bumping).
+- Model downloads pin `/resolve/<commit>/` URLs with SHA-256 in `ModelCatalog`; never `main`.
+- JUnit 4 only in tests (`org.junit.Test`), no kotlin.test on the classpath.
+- Windows shell note: heredoc-in-shell corrupts backslashes in generated Kotlin; write
+  generator scripts to a file and use `chr(92)` when a literal backslash is needed.

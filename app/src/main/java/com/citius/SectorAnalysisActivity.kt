@@ -66,8 +66,17 @@ class SectorAnalysisActivity : ComponentActivity() {
     private var preferredRefId: String? = null
     private var mode by mutableStateOf(Mode.SECTORS)
 
+    // Coach state. [coachFacts] keeps the input alive for chat after generation.
+    private var coachReport by mutableStateOf<CoachOrchestrator.Report?>(null)
+    private var coachInput: CoachOrchestrator.Input? = null
+    private var coachBusy = false
+    private var coachStatus by mutableStateOf("")
+    private var coachSignature: String? = null
+    private var chatLog by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    private var chatBusy = false
+
     private enum class Mode(val label: String) {
-        SECTORS("sectors"), SUMMARY("summary"), SPLITS("splits"), CHANNELS("channels");
+        SECTORS("sectors"), SUMMARY("summary"), SPLITS("splits"), CHANNELS("channels"), COACH("coach");
         val next get() = values()[(ordinal + 1) % values().size]
     }
 
@@ -413,11 +422,23 @@ class SectorAnalysisActivity : ComponentActivity() {
     /** RaceChrono-style: choose which lap defines sector gates and best-lap deltas. */
     private fun pickReferenceLap() {
         if (busy || lastLaps.isEmpty()) { message("Load a session first."); return }
+        // Annotate each choice with its duration so picking the fastest or the
+        // last lap does not require memorizing numbers. Best/last get markers.
+        val durations = lastReport?.laps?.associate { it.lapId to it.durationSeconds } ?: emptyMap()
+        val bestId = lastReport?.laps
+            ?.filter { it.durationSeconds != null }?.minByOrNull { it.durationSeconds!! }?.lapId
+        val items = lastLaps.mapIndexed { index, lap ->
+            val duration = durations[lap.id]
+            val marks = buildString {
+                if (lap.id == bestId) append(" ★ BEST")
+                if (index == lastLaps.lastIndex) append(" • LAST")
+                if (lap.id == lastReport?.referenceLapId) append(" ✓")
+            }
+            "${lap.label} — ${SectorFormat.seconds(duration)}$marks"
+        }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("Reference lap")
-            .setItems(lastLaps.map {
-                it.label + if (it.id == lastReport?.referenceLapId) " (current)" else ""
-            }.toTypedArray()) { _, index ->
+            .setItems(items) { _, index ->
                 preferredRefId = lastLaps[index].id
                 refresh()
             }
@@ -462,6 +483,7 @@ class SectorAnalysisActivity : ComponentActivity() {
             Mode.SUMMARY -> summaryRows(report, bestLap)
             Mode.SPLITS -> splitRows(report, bestLap)
             Mode.CHANNELS -> channelRows()
+            Mode.COACH -> coachRows()
         }
 
         val allWarnings = buildList {
@@ -503,8 +525,9 @@ class SectorAnalysisActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val lapWidth = lapColumnWidth(report.laps.size, dp(92))
         row.addView(cell("SECTOR\nreference m", cream, bold = true),
-            LinearLayout.LayoutParams(dp(92), dp(72)))
+            LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.WRAP_CONTENT))
         report.laps.forEachIndexed { index, lap ->
             val tag = buildString {
                 if (lap.lapId == report.referenceLapId) append(" REF")
@@ -513,12 +536,11 @@ class SectorAnalysisActivity : ComponentActivity() {
             // Sequential comparison ID keeps laps sharing a lap number distinct.
             row.addView(cell("${index + 1}: ${lap.label}$tag\n${SectorFormat.seconds(lap.durationSeconds)}",
                 if (tag.isEmpty()) cream else good, bold = true).apply {
-                maxLines = 4
-                ellipsize = android.text.TextUtils.TruncateAt.END
                 contentDescription = "Lap ${index + 1}: ${lap.label}, " +
                     SectorFormat.seconds(lap.durationSeconds) + tag.trim()
             },
-                LinearLayout.LayoutParams(dp(96), dp(72)).apply { leftMargin = dp(4) })
+                LinearLayout.LayoutParams(lapWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { leftMargin = dp(4) })
         }
         return row
     }
@@ -535,25 +557,31 @@ class SectorAnalysisActivity : ComponentActivity() {
         }
         val bounds = String.format(Locale.US, "%s\n%.0f–%.0f m",
             sector.label, sector.startDistanceM, sector.endDistanceM)
+        val lapWidth = lapColumnWidth(laps.size, dp(92))
         row.addView(cell(bounds, cream, bold = true),
-            LinearLayout.LayoutParams(dp(92), dp(44)).apply { topMargin = dp(2) })
+            LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) })
         for (lap in laps) {
             val metrics = lap.sectors.firstOrNull { it.sectorIndex == sector.index }
             val isBest = best != null && best.lapId == lap.lapId
             val text = SectorFormat.seconds(metrics?.timeSeconds) + "\n" +
                 (if (isBest) "winner" else SectorFormat.deltaSeconds(metrics?.timeSeconds, best?.timeSeconds))
             row.addView(cell(text, if (isBest) good else muted, bold = isBest),
-                LinearLayout.LayoutParams(dp(96), dp(44)).apply { leftMargin = dp(4); topMargin = dp(2) })
+                LinearLayout.LayoutParams(lapWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { leftMargin = dp(4); topMargin = dp(2) })
         }
         return row
     }
 
     /** RaceChrono "Summary" mode: time, delta vs best, distance, top speed per lap. */
     private fun summaryRows(report: SectorReport, bestLap: LapSectorResult?) {
+        val total = resources.displayMetrics.widthPixels - dp(32)
+        val firstWidth = (total * 0.28f).toInt()
+        val restWidth = (total - firstWidth - dp(4) * 4) / 4
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf("LAP", "TIME", "Δ BEST", "DIST", "TOP km/h").forEachIndexed { i, t ->
             row.addView(cell(t, cream, bold = true), LinearLayout.LayoutParams(
-                if (i == 0) dp(120) else dp(76), dp(36)).apply { if (i > 0) leftMargin = dp(4) })
+                if (i == 0) firstWidth else restWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { if (i > 0) leftMargin = dp(4) })
         }
         tableBox.addView(row)
         for (lap in report.laps) {
@@ -567,7 +595,8 @@ class SectorAnalysisActivity : ComponentActivity() {
                     ?.let { String.format(Locale.US, "%.1f", it * 3.6) } ?: "--")
             values.forEachIndexed { i, v ->
                 r.addView(cell(v, if (lap.lapId == bestLap?.lapId) good else cream),
-                    LinearLayout.LayoutParams(if (i == 0) dp(120) else dp(76), dp(40))
+                    LinearLayout.LayoutParams(if (i == 0) firstWidth else restWidth,
+                        LinearLayout.LayoutParams.WRAP_CONTENT)
                         .apply { if (i > 0) leftMargin = dp(4); topMargin = dp(2) })
             }
             tableBox.addView(r)
@@ -577,10 +606,11 @@ class SectorAnalysisActivity : ComponentActivity() {
     /** RaceChrono "Splits" mode: cumulative time at each sector end. */
     private fun splitRows(report: SectorReport, bestLap: LapSectorResult?) {
         tableBox.addView(headerRow(report, bestLap))
+        val lapWidth = lapColumnWidth(report.laps.size, dp(92))
         for (sector in report.sectors) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.addView(cell("Split ${sector.index + 1}\n@ ${"%.0f".format(sector.endDistanceM)} m", cream, bold = true),
-                LinearLayout.LayoutParams(dp(92), dp(44)).apply { topMargin = dp(2) })
+                LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) })
             for (lap in report.laps) {
                 val cumulative = lap.sectors
                     .filter { it.sectorIndex <= sector.index }
@@ -591,7 +621,8 @@ class SectorAnalysisActivity : ComponentActivity() {
                     })
                 row.addView(cell(text, if (lap.lapId == bestLap?.lapId) good else muted,
                     bold = lap.lapId == bestLap?.lapId),
-                    LinearLayout.LayoutParams(dp(96), dp(44)).apply { leftMargin = dp(4); topMargin = dp(2) })
+                    LinearLayout.LayoutParams(lapWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+                        .apply { leftMargin = dp(4); topMargin = dp(2) })
             }
             tableBox.addView(row)
         }
@@ -605,17 +636,21 @@ class SectorAnalysisActivity : ComponentActivity() {
             C("lateral G") { it.lateralG },
             C("longitudinal G") { it.longitudinalG },
             C("pedal %") { it.pedalPercent })
+        val lapWidth = lapColumnWidth(lastLaps.size, dp(92))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(cell("CHANNEL", cream, bold = true), LinearLayout.LayoutParams(dp(120), dp(36)))
+        row.addView(cell("CHANNEL", cream, bold = true),
+            LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.WRAP_CONTENT))
         lastLaps.forEach {
-            row.addView(cell(it.label, cream, bold = true).apply { maxLines = 3 },
-                LinearLayout.LayoutParams(dp(120), dp(36)).apply { leftMargin = dp(4) })
+            row.addView(cell(it.label, cream, bold = true),
+                LinearLayout.LayoutParams(lapWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { leftMargin = dp(4) })
         }
         tableBox.addView(row)
         for (c in channels) {
             for (stat in listOf("max", "avg", "min")) {
                 val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                r.addView(cell("${c.label}\n$stat", muted), LinearLayout.LayoutParams(dp(120), dp(40)))
+                r.addView(cell("${c.label}\n$stat", muted),
+                    LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.WRAP_CONTENT))
                 for (lap in lastLaps) {
                     val vs = lap.samples.mapNotNull(c.get)
                     val v = when (stat) {
@@ -623,9 +658,299 @@ class SectorAnalysisActivity : ComponentActivity() {
                         else -> if (vs.isEmpty()) null else vs.average()
                     }
                     r.addView(cell(v?.let { String.format(Locale.US, "%.1f", it) } ?: "--", cream),
-                        LinearLayout.LayoutParams(dp(120), dp(40)).apply { leftMargin = dp(4); topMargin = dp(2) })
+                        LinearLayout.LayoutParams(lapWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+                            .apply { leftMargin = dp(4); topMargin = dp(2) })
                 }
                 tableBox.addView(r)
+            }
+        }
+    }
+
+
+    // ---------- Coach ----------
+
+    /** Tracks the analysis generation the coach report was built from. */
+    private var coachGen = -1
+
+    private fun sessionType(): String =
+        sessionDir?.let { if (SessionStore.info(it).isAutocross) "autocross" else "track" } ?: "imported"
+
+    /** The car named in the session metadata, matched against stored profiles. */
+    private fun resolveCarProfile(session: File?): CarProfile? {
+        val dir = session ?: return null
+        val carName = runCatching {
+            File(dir, "session.txt").readLines()
+                .firstOrNull { it.startsWith("car=") }?.removePrefix("car=")?.trim()
+        }.getOrNull() ?: return null
+        if (carName.isEmpty()) return null
+        val root = getExternalFilesDir(null) ?: filesDir
+        return CarStore.list(root).firstOrNull { it.name == carName }?.profile
+    }
+
+    /**
+     * Generates (or reuses) the coach report. Everything heavy runs on a
+     * background thread: fact computation, model loading, and generation.
+     */
+    private fun ensureCoachReport() {
+        val report = lastReport ?: return
+        val laps = lastLaps
+        if (laps.isEmpty() || coachBusy) return
+        if (coachReport != null && coachGen == generation) return
+        coachBusy = true
+        val gen = generation
+        thread(name = "coach-report") {
+            try {
+                val session = sessionDir
+                val entries = session?.let { SetupLog.read(SetupLog.file(it)) } ?: emptyList()
+                val profile = resolveCarProfile(session)
+                val facts = CoachFacts.build(report, laps, entries, profile)
+                val candidates = Coach.rank(CoachRules.evaluate(facts))
+                val tier = CoachRuntime.resolveTier(this)
+                val input = CoachOrchestrator.Input(facts, candidates, profile, entries, tier, sessionType())
+                val cached = session?.let { CoachStore.readReport(it) }
+                val result = if (CoachStore.fresh(cached, input)) {
+                    cached!!
+                } else {
+                    val model = CoachRuntime.model(this)
+                    // First-load benchmark: measures speed for the tier-downgrade
+                    // decision and records peak memory for pre-generation checks.
+                    if (model != null) {
+                        val rootDir = getExternalFilesDir(null)
+                        val installed = rootDir?.let { ModelStore.installed(it) }
+                        if (rootDir != null && installed != null &&
+                            ModelStore.peakRss(rootDir, installed.id) == null) {
+                            val gpu = ModelCatalog.forId(installed.id)?.gpu == true &&
+                                CoachRuntime.gpuProven(this)
+                            CoachRuntime.benchmark(this, model, gpu)
+                        }
+                    }
+                    val generated = kotlinx.coroutines.runBlocking {
+                        CoachOrchestrator.generate(input, model)
+                    }
+                    session?.let { CoachStore.writeReport(it, generated) }
+                    generated
+                }
+                runOnUiThread {
+                    if (gen != generation || gone) return@runOnUiThread
+                    coachBusy = false
+                    coachReport = result
+                    coachInput = input
+                    coachGen = gen
+                    coachStatus = ""
+                    session?.let { dir ->
+                        chatLog = CoachStore.readChat(dir).map { it.question to it.answer }
+                    }
+                    renderResults()
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    if (gen != generation || gone) return@runOnUiThread
+                    coachBusy = false
+                    coachStatus = "Coach failed: ${error.message ?: error.javaClass.simpleName}"
+                    renderResults()
+                }
+            }
+        }
+    }
+
+    private fun coachText(text: String, bold: Boolean = false) = TextView(this).apply {
+        this.text = text
+        textSize = 12f
+        setTextColor(cream)
+        CockpitStyle.typography(this, bold, false)
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+    }
+
+    private fun coachCard(card: CoachOrchestrator.ReportCard): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(panel)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        val titleColor = if (card.cat == "SETUP") accent else cream
+        box.addView(TextView(this).apply {
+            text = card.title
+            textSize = 13f
+            setTextColor(titleColor)
+            CockpitStyle.typography(this, true, false)
+        })
+        box.addView(TextView(this).apply {
+            text = card.body
+            textSize = 12f
+            setTextColor(if (card.fallback) muted else cream)
+            setPadding(0, dp(4), 0, 0)
+        })
+        card.change?.takeIf { card.cat == "SETUP" }?.let { change ->
+            box.addView(TextView(this).apply {
+                text = change
+                textSize = 12f
+                setTextColor(accent)
+                CockpitStyle.typography(this, true, true)
+                setPadding(0, dp(4), 0, 0)
+            })
+            if (sessionDir != null && card.adj != null) {
+                box.addView(actionButton("MARK APPLIED").apply {
+                    setOnClickListener { markApplied(card) }
+                })
+            }
+        }
+        return box
+    }
+
+    /** Records a setup card's change in setup.csv at the next run number. */
+    private fun markApplied(card: CoachOrchestrator.ReportCard) {
+        val dir = sessionDir ?: return
+        val change = card.change ?: return
+        val adj = card.adj ?: return
+        val after = change.substringAfter("->", "").trim()
+        val tokens = after.split(Regex("\\s+"))
+        val value = tokens.firstOrNull()?.toDoubleOrNull()
+        if (value == null) { message("Cannot parse the new value from '" + change + "'."); return }
+        val unit = tokens.drop(1).joinToString(" ")
+        val input = coachInput ?: return
+        val nextRun = (input.facts.runs.maxOfOrNull { it.run } ?: 0) + 1
+        SetupLog.append(SetupLog.file(dir), listOf(
+            SetupLog.Entry(nextRun, SetupLog.Kind.SETUP, adj,
+                value.toString().removeSuffix(".0"), unit, "user", "marked applied")))
+        message("Recorded: " + change + " (applies from run " + nextRun + ").")
+        coachGen = -1
+        coachReport = null
+        renderResults()
+    }
+
+    private fun coachRows() {
+        if (coachBusy) {
+            tableBox.addView(coachText(if (CoachRuntime.resolveTier(this).hasModel)
+                "The coach model is analyzing the session (first load can take a minute)..."
+            else "Preparing the coaching report..."))
+            return
+        }
+        if (coachStatus.isNotEmpty()) {
+            tableBox.addView(coachText(coachStatus))
+        }
+        val report = coachReport
+        if (report == null) {
+            if (coachStatus.isEmpty()) tableBox.addView(coachText("Preparing the coaching report..."))
+            ensureCoachReport()
+            return
+        }
+        val tier = CoachRuntime.resolveTier(this)
+        if (!tier.hasModel) {
+            tableBox.addView(coachText("Rule-based tips. " + CoachRuntime.selection(this).reason))
+        }
+        tableBox.addView(coachText(report.summary, bold = true))
+        report.cards.forEach { card ->
+            tableBox.addView(coachCard(card), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        if (report.cards.isEmpty()) {
+            tableBox.addView(coachText("No coaching points detected yet. More complete runs will help."))
+        }
+        chatRows()
+        promptRows()
+        if (coachGen != generation) ensureCoachReport()
+    }
+
+    /** Copy-to-clipboard access to the exact prompt/raw output for frontier-model comparison. */
+    private fun promptRows() {
+        val input = coachInput ?: return
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun copyButton(label: String, text: () -> String?) {
+            row.addView(Button(this).apply {
+                this.text = label
+                textSize = 10f
+                CockpitStyle.typography(this, true, true)
+                setOnClickListener {
+                    val body = text()
+                    if (body.isNullOrEmpty()) message("Nothing to copy yet.")
+                    else {
+                        (getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                            .setPrimaryClip(android.content.ClipData.newPlainText(label, body))
+                        message("$label copied — paste it into your model.")
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                if (row.childCount > 0) leftMargin = dp(6); topMargin = dp(6)
+            })
+        }
+        copyButton("COPY PROMPT") {
+            runCatching { CoachOrchestrator.promptText(input) }.getOrNull()
+        }
+        copyButton("COPY RAW OUTPUT") { coachReport?.modelRaw }
+        tableBox.addView(row)
+    }
+
+    private fun chatRows() {
+        if (coachInput == null) return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(panel)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        box.addView(TextView(this).apply {
+            text = "ASK ABOUT THIS SESSION"
+            textSize = 11f
+            setTextColor(muted)
+            CockpitStyle.typography(this, true, false)
+        })
+        for (pair in chatLog) {
+            box.addView(TextView(this).apply {
+                text = "You: " + pair.first
+                textSize = 12f
+                setTextColor(cream)
+                setPadding(0, dp(6), 0, 0)
+            })
+            box.addView(TextView(this).apply {
+                text = pair.second
+                textSize = 12f
+                setTextColor(muted)
+                setPadding(dp(8), dp(2), 0, 0)
+            })
+        }
+        val entry = android.widget.EditText(this).apply {
+            hint = "e.g. where should I brake later?"
+            textSize = 12f
+            setTextColor(cream)
+            setHintTextColor(muted)
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(entry, LinearLayout.LayoutParams(0, -2, 1f).apply { topMargin = dp(6) })
+        row.addView(actionButton("SEND").apply {
+            setOnClickListener {
+                val question = entry.text.toString().trim()
+                if (question.isNotEmpty()) {
+                    entry.text.clear()
+                    askCoach(question)
+                }
+            }
+        }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6); leftMargin = dp(6) })
+        box.addView(row)
+        tableBox.addView(box, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+    }
+
+    private fun askCoach(question: String) {
+        val input = coachInput ?: return
+        if (chatBusy) return
+        chatBusy = true
+        val gen = generation
+        chatLog = chatLog + (question to "...")
+        renderResults()
+        thread(name = "coach-chat") {
+            val answer = try {
+                kotlinx.coroutines.runBlocking {
+                    CoachChat.answer(question, input, coachReport?.summary ?: "", CoachRuntime.model(this@SectorAnalysisActivity))
+                }
+            } catch (error: Exception) {
+                CoachChat.Answer(CoachPrompts.CANT_TELL, model = false)
+            }
+            runOnUiThread {
+                if (gen != generation || gone) return@runOnUiThread
+                chatBusy = false
+                chatLog = chatLog.dropLast(1) + (question to answer.text)
+                sessionDir?.let {
+                    CoachStore.appendChat(it, CoachStore.ChatTurn(question, answer.text,
+                        System.currentTimeMillis(), answer.model))
+                }
+                renderResults()
             }
         }
     }
@@ -715,6 +1040,18 @@ class SectorAnalysisActivity : ComponentActivity() {
 
     private fun rowHeight(height: Int) = LinearLayout.LayoutParams(-1, dp(height))
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    /**
+     * Width of a per-lap table column in px: the screen width minus the page
+     * padding, label column and inter-column margins, shared evenly between
+     * laps. Floored so very lap-heavy sessions scroll horizontally instead of
+     * crushing columns into unreadability.
+     */
+    private fun lapColumnWidth(lapCount: Int, labelWidth: Int): Int {
+        val margins = dp(4) * lapCount
+        val available = resources.displayMetrics.widthPixels - dp(32) - labelWidth - margins
+        return maxOf(dp(72), available / lapCount.coerceAtLeast(1))
+    }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)

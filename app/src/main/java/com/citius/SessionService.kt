@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
+import java.io.File
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
@@ -320,6 +321,7 @@ class SessionService : Service() {
         }
         session = log
         activeInsta?.diagnostic?.let { log.cameraDiagnostic(it, "session_start", SystemClock.elapsedRealtimeNanos()) }
+        writeSetupBaseline(log.dir)
         sessionStartNanos = SystemClock.elapsedRealtimeNanos()
         renderLog()
         return log
@@ -335,15 +337,37 @@ class SessionService : Service() {
         renderLog()
     }
 
-    private fun sessionMetadata(): Map<String, String> = mapOf(
-        "app" to "Citius ${packageManager.getPackageInfo(packageName, 0).versionName}",
-        "phone" to "${Build.MANUFACTURER} ${Build.MODEL}",
-        "android" to Build.VERSION.RELEASE,
-        "gps" to gpsName.ifEmpty { "not connected" },
-        "obd" to obdName.ifEmpty { "not connected" },
-        "camera" to camera.state.name.ifEmpty { "not connected" },
-        "phone_camera" to if (phoneCamEnabled) "phone built-in camera" else "not used"
-    )
+    private fun sessionMetadata(): Map<String, String> = buildMap {
+        put("app", "Citius ${packageManager.getPackageInfo(packageName, 0).versionName}")
+        put("phone", "${Build.MANUFACTURER} ${Build.MODEL}")
+        put("android", Build.VERSION.RELEASE)
+        put("gps", gpsName.ifEmpty { "not connected" })
+        put("obd", obdName.ifEmpty { "not connected" })
+        put("camera", camera.state.name.ifEmpty { "not connected" })
+        put("phone_camera", if (phoneCamEnabled) "phone built-in camera" else "not used")
+        activeCar()?.let { put("car", it.name) }
+    }
+
+    internal fun carsRoot(): File = File(getExternalFilesDir(null) ?: filesDir, "cars")
+
+    /** The car marked active in the profile editor, if it still exists. */
+    internal fun activeCar(): CarStore.Car? {
+        val name = getSharedPreferences("cars", MODE_PRIVATE).getString("active", null) ?: return null
+        return CarStore.list(getExternalFilesDir(null) ?: filesDir).firstOrNull { it.name == name }
+    }
+
+    /**
+     * Copies the active car's adjustable values into the session's setup.csv
+     * as the run-0 baseline. Never fatal: setup logging must not break
+     * recording.
+     */
+    private fun writeSetupBaseline(dir: File) {
+        val car = activeCar() ?: return
+        runCatching {
+            val baseline = SetupLog.baseline(car.profile)
+            if (baseline.isNotEmpty()) SetupLog.write(SetupLog.file(dir), baseline)
+        }
+    }
 
     internal fun connectGps(device: BluetoothDevice) {
         if (Build.VERSION.SDK_INT >= 31 &&
@@ -526,6 +550,7 @@ class SessionService : Service() {
         }
         autoSession = auto
         autoSessionLabel = auto.dir.name
+        writeSetupBaseline(auto.dir)
         autoEngine = AutocrossTiming(course)
         autoRunIndex = 0
         autoRunStem = null
@@ -1018,6 +1043,7 @@ class SessionService : Service() {
 
         obdName = device.name ?: device.address
         val deviceName = obdName
+        val coachingOnly = getSharedPreferences("obd", MODE_PRIVATE).getBoolean("coaching_pids", true)
         lateinit var client: Elm327Client
         client = Elm327Client(device, object : Elm327Client.Listener {
             override fun onStatus(status: String) {
@@ -1052,7 +1078,7 @@ class SessionService : Service() {
                     changed()
                 }
             }
-        })
+        }, pidFilter = if (coachingOnly) { pid -> pid.pid in ObdPids.coaching } else null)
         obdClient = client
         changed()
         client.connect()

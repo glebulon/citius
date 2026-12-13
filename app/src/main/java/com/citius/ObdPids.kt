@@ -144,6 +144,28 @@ object ObdPids {
 
     private val byPid = all.associateBy { it.pid }
 
+    /**
+     * Coaching PID set: the fast driving channels the coach needs (RPM, pedal,
+     * throttle plate, OBD speed, gear ratio) plus the slow condition
+     * temperatures. Dropping everything else roughly doubles the fast-channel
+     * sample rate on a typical adapter.
+     */
+    val coaching = setOf(
+        0x0C, // Engine speed
+        0x0D, // Vehicle speed
+        0x11, // Throttle position
+        0x45, // Relative throttle
+        0x49, // Accel pedal D
+        0x4A, // Accel pedal E
+        0x5A, // Relative accel pedal
+        0x8D, // Throttle position G
+        0xA4, // Gear ratio (bit-encoded)
+        0x05, // Coolant temp
+        0x0F, // Intake air temp
+        0x46, // Ambient air temp
+        0x5C  // Engine oil temp
+    )
+
     fun forPid(pid: Int): ObdPid? = byPid[pid]
 
     fun decode(pid: ObdPid, response: String): List<ObdValue>? {

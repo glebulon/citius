@@ -1,0 +1,5 @@
+run,stem,recording_start_ns,timing_start_gps_utc_s,timing_finish_gps_utc_s,duration_s,status
+1,run-001,1077000000000,47702.092,47731.500,29.408,completed
+2,run-002,1154000000000,47882.092,47909.800,27.708,completed
+3,run-003,1231000000000,48062.092,48088.500,26.408,completed
+4,run-004,1308000000000,48242.092,48269.600,27.508,completed

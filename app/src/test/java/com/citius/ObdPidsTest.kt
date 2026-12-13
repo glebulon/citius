@@ -1,6 +1,7 @@
 package com.citius
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -118,5 +119,23 @@ class ObdPidsTest {
     @Test(expected = NoEcuResponseException::class)
     fun sessionReportsMissingEcu() {
         Elm327Session { _, _ -> "SEARCHING...\rUNABLE TO CONNECT\r" }.discoverSupported()
+    }
+
+    @Test fun coachingSetCoversFastDrivingChannelsAndConditionTemps() {
+        // Every coaching PID exists and decodable fast channels dominate the set.
+        for (pid in ObdPids.coaching) {
+            assertNotNull("PID %02X missing from catalog".format(pid), ObdPids.forPid(pid))
+        }
+        val labels = ObdPids.coaching.mapNotNull { ObdPids.forPid(it) }
+            .flatMap { it.fields }.map { it.label }
+        assertTrue("Engine speed" in labels)
+        assertTrue("Vehicle speed" in labels)
+        assertTrue("Throttle position" in labels)
+        assertTrue(labels.any { it.startsWith("Accel pedal") || it == "Relative accel pedal" })
+        assertTrue("Gear ratio" in labels)
+        assertTrue("Coolant temp" in labels)
+        assertTrue("Intake air temp" in labels)
+        assertTrue("Ambient air temp" in labels)
+        assertTrue("Engine oil temp" in labels)
     }
 }

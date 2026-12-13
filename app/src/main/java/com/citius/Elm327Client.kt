@@ -67,7 +67,8 @@ class Elm327Session(private val send: (command: String, timeoutMs: Long) -> Stri
 
 class Elm327Client(
     private val device: BluetoothDevice,
-    private val listener: Listener
+    private val listener: Listener,
+    private val pidFilter: ((ObdPid) -> Boolean)? = null
 ) {
     interface Listener {
         fun onStatus(status: String)
@@ -95,6 +96,7 @@ class Elm327Client(
                 val adapter = session.initialize()
                 val supported = discover(session) ?: return@Thread
                 val pids = ObdPids.all.filter { it.pid in supported }
+                    .filter { pidFilter?.invoke(it) ?: true }
                 if (pids.isEmpty()) throw IOException("ECU reports no decodable Service 01 PIDs")
                 val info = ObdAdapterInfo(adapter, session.protocol(), pids)
                 listener.onConnected(info)

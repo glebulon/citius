@@ -143,12 +143,8 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
                         item { RecordedSplit(timeline,progress,report,seek) }
                         item { RecordedTrack(timeline,progress,report,seek) }
                         item { RecordedCharts(timeline,progress,report,seek) }
-                        if(!report?.sectors.isNullOrEmpty())item {
-                            CockpitLabel("SECTOR BREAKDOWN • TAP TO JUMP")
-                        }
-                        items(report?.sectors?.size ?: 0) { index ->
-                            val sector=report!!.sectors[index]
-                            RecordedSectorCard(timeline,sector,report,seek) { onSector(sector) }
+                        if(report!=null)item {
+                            SectorDeltaTable(timeline,report,onSector)
                         }
                         item {
                             CockpitOutlinedButton(onClick={details=!details},modifier=Modifier.fillMaxWidth()) { Text(if(details)"HIDE COMPARISON TABLE" else "FULL COMPARISON TABLE") }
@@ -157,8 +153,8 @@ fun RecordedTelemetryScreen(dark:Boolean,laps:List<TelemetryLap>,report:SectorRe
                             item { CockpitOutlinedButton(onClick=onMode) { Text("TABLE: $mode") } }
                             item { AndroidView(factory={ context ->
                                 (table.parent as? ViewGroup)?.removeView(table)
-                                ScrollView(context).apply { addView(HorizontalScrollView(context).apply { addView(table) }) }
-                            },modifier=Modifier.fillMaxWidth().height(320.dp)) }
+                                HorizontalScrollView(context).apply { addView(table) }
+                            },modifier=Modifier.fillMaxWidth().wrapContentHeight()) }
                         }
                     }
                     item {
@@ -206,7 +202,7 @@ private fun RecordedSplit(data:RecordedTimeline,progress:Float,report:SectorRepo
                     CockpitActionSurface(onClick={seek(data.progressAtDistance(s.apexDistanceM))},modifier=Modifier.width(104.dp),
                         color=color.copy(alpha=.12f),shape=RoundedCornerShape(12.dp),border=BorderStroke(1.dp,color)) {
                         Column(Modifier.padding(9.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
-                            CockpitLabel("${s.label} ${if(best)"★ BEST" else if(diff!=null && diff>0)"▲" else ""}")
+                            CockpitLabel("S${s.index+1} ${if(best)"★" else if(diff!=null && diff>0)"▲" else ""}")
                             CockpitNumber("${n(metrics?.timeSeconds,3)}s",13)
                             CockpitNumber(if(diff==null)"—" else signed(diff),10,color)
                         }
@@ -263,11 +259,20 @@ private fun RecordedTrack(data:RecordedTimeline,progress:Float,report:SectorRepo
             val start=trackPosition(data.samples.first(),data,size.width,size.height)
             drawLine(scheme.onSurface,start-Offset(0f,8.dp.toPx()),start+Offset(0f,8.dp.toPx()),2.dp.toPx())
             drawLabel("START",start+Offset(4.dp.toPx(),15.dp.toPx()),scheme.onSurfaceVariant)
+            // Sector gates get dots always but labels only where they do not
+            // collide — on tight circuits full labels pile up into unreadable
+            // noise. Numbers only; the sector list below carries the names.
+            val placed=mutableListOf<Offset>()
             report?.sectors?.forEach { s ->
                 data.at(data.progressAtDistance(s.endDistanceM))?.let {
                     val o=trackPosition(it,data,size.width,size.height)
                     drawCircle(scheme.onSurface,2.5.dp.toPx(),o)
-                    drawLabel(s.label,o+Offset(4.dp.toPx(),-5.dp.toPx()),scheme.onSurfaceVariant)
+                    val anchor=o+Offset(5.dp.toPx(),-4.dp.toPx())
+                    val crowded=placed.any { p -> abs(p.x-anchor.x)<14.dp.toPx() && abs(p.y-anchor.y)<10.dp.toPx() }
+                    if(!crowded) {
+                        drawLabel("${s.index+1}",anchor,scheme.onSurfaceVariant)
+                        placed+=anchor
+                    }
                 }
             }
             current?.let {
@@ -378,26 +383,42 @@ private fun DrawScope.drawLabel(text:String,at:Offset,color:Color) {
     })
 }
 
+/**
+ * Compact per-sector comparison of the active lap against the reference:
+ * sector time each and the delta between them, one line per sector.
+ * Tapping a row opens the sector detail dialog. Replaces the old
+ * one-big-card-per-sector breakdown, which did not scale past a few sectors.
+ */
 @Composable
-private fun RecordedSectorCard(data:RecordedTimeline,sector:SectorDefinition,report:SectorReport,seek:(Float)->Unit,onDetails:()->Unit) {
-    val current=report.laps.firstOrNull {it.lapId==data.lap.id}?.sectors?.firstOrNull {it.sectorIndex==sector.index}
-    val ref=report.laps.firstOrNull {it.lapId==data.reference?.id}?.sectors?.firstOrNull {it.sectorIndex==sector.index}
-    val diff=current?.timeSeconds?.let {t->ref?.timeSeconds?.let {t-it}}
+private fun SectorDeltaTable(data:RecordedTimeline,report:SectorReport,onSector:(SectorDefinition)->Unit) {
     val c=LocalTelemetryColors.current;val scheme=MaterialTheme.colorScheme
-    CockpitActionSurface(onClick={seek(data.progressAtDistance(sector.apexDistanceM))},shape=RoundedCornerShape(14.dp),
-        border=BorderStroke(1.dp,scheme.outline),modifier=Modifier.fillMaxWidth().semantics {contentDescription="${sector.label}. Jump to sector"}) {
-        Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                Text("${sector.label} • ${sector.sectorType}",fontSize=12.sp,fontWeight=FontWeight.Bold)
-                CockpitNumber(if(diff==null)"—" else signed(diff),12,if(diff!=null && diff>0)c.slower else c.faster)
-            }
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                listOf("DECEL PROXY" to "${n(current?.decelPointM,0)} m", "MIN SPEED" to "${n(current?.apexSpeedMps?.times(2.236936))} MPH",
-                    "PEDAL ON" to "${n(current?.gasPickupM,0)} m").forEach { (label,value) ->
-                    Column {CockpitLabel(label);CockpitNumber(value,12)}
-                }
-            }
-            CockpitTextButton(onClick=onDetails,contentPadding=PaddingValues(0.dp)) {Text("SECTOR DETAILS",fontSize=10.sp)}
+    val activeResult=report.laps.firstOrNull {it.lapId==data.lap.id}
+    val refResult=report.laps.firstOrNull {it.lapId==data.reference?.id}
+    fun delta(v:Double?):String=v?.let { (if(it<=0)"−" else "+")+n(abs(it),2) } ?: "—"
+    CockpitPanel {
+        CockpitLabel("SECTORS • ${data.lap.label.uppercase()} VS ${data.reference?.label?.uppercase() ?: "NO REF"} • TAP FOR DETAILS")
+        Row(Modifier.fillMaxWidth().padding(top=4.dp),verticalAlignment=Alignment.CenterVertically) {
+            CockpitLabel("SECTOR",Modifier.weight(1.4f))
+            CockpitLabel(data.lap.label.uppercase().take(10),Modifier.weight(1f))
+            CockpitLabel("REF",Modifier.weight(1f))
+            CockpitLabel("Δ",Modifier.weight(1f))
         }
+        report.sectors.forEach { s ->
+            val cur=activeResult?.sectors?.firstOrNull {it.sectorIndex==s.index}
+            val ref=refResult?.sectors?.firstOrNull {it.sectorIndex==s.index}
+            val diff=cur?.timeSeconds?.let {t->ref?.timeSeconds?.let {t-it}}
+            val tone=if(diff==null)scheme.onSurfaceVariant else if(diff>0)c.slower else c.faster
+            Row(Modifier.fillMaxWidth().clickable { onSector(s) }.padding(vertical=5.dp),
+                verticalAlignment=Alignment.CenterVertically) {
+                Text("S${s.index+1} ${s.sectorType}",fontSize=11.sp,modifier=Modifier.weight(1.4f),
+                    maxLines=1,color=scheme.onSurface)
+                Box(Modifier.weight(1f)) { CockpitNumber(n(cur?.timeSeconds,2),11,scheme.onSurface) }
+                Box(Modifier.weight(1f)) { CockpitNumber(n(ref?.timeSeconds,2),11,scheme.onSurfaceVariant) }
+                Box(Modifier.weight(1f)) { CockpitNumber(delta(diff),11,tone) }
+            }
+            HorizontalDivider(color=scheme.outline.copy(alpha=.35f))
+        }
+        if(refResult==null)Text("Pick a reference lap (VS REF, top right) to see per-sector deltas.",
+            fontSize=10.sp,color=scheme.onSurfaceVariant)
     }
 }

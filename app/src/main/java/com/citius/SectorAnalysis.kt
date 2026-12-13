@@ -41,7 +41,11 @@ data class SectorMetrics(
     val meanAccelerationProgress: Double? = null,
     val turnEventCount: Int? = null,
     val turnTimeSeconds: Double? = null,
-    val maxTurnTimeSeconds: Double? = null
+    val maxTurnTimeSeconds: Double? = null,
+    /** Time neither braking nor accelerating (|longG| < 0.05, pedal <= 10% when present). */
+    val coastingSeconds: Double? = null,
+    /** Distance actually driven inside the sector gates, in meters. */
+    val drivenDistanceM: Double? = null
 )
 
 data class LapSectorResult(
@@ -101,8 +105,14 @@ object SectorAnalysis {
         // Stored track sectors win: boundaries between the course's own split gates,
         // deterministic for every session on this track.
         val storedGates = courseSectors?.takeIf { it.isNotEmpty() }
-            ?.map { Gate(it.center, it.headingDeg) }
-        val courseBounds = storedGates?.let { sg -> matchGates(ref, ref, sg)?.map { t -> distanceAtTime(ref, t) } }
+            ?.map { Gate(it.center, Math.toRadians(it.headingDeg)) }
+        // matchGates prepends the lap start and appends the lap end; only the
+        // interior gate crossings are sector boundaries here.
+        val courseBounds = storedGates?.let { sg ->
+            matchGates(ref, ref, sg)?.let { ts ->
+                ts.subList(1, ts.size - 1).map { t -> distanceAtTime(ref, t) }
+            }
+        }
         if (storedGates != null && courseBounds == null)
             warnings += "Stored track sector gates do not match the reference lap; auto-detecting sectors instead."
         val plans: List<SectorPlan>
@@ -169,7 +179,10 @@ object SectorAnalysis {
             bests.takeIf { it.size == definitions.size }?.sumOf { it.timeSeconds },
             results.mapNotNull { it.durationSeconds }.minOrNull(), warnings,
             buildInsights(results, bests, definitions),
-            if (storedGates == null) gates.map { TimingLine(it.center, it.heading, 30.0) }
+            if (storedGates == null) gates.map {
+                // Internal gate headings are radians; TimingLine/course.txt carry degrees.
+                TimingLine(it.center, (Math.toDegrees(it.heading) + 360.0) % 360.0, 30.0)
+            }
             else emptyList())
     }
 
@@ -194,7 +207,11 @@ object SectorAnalysis {
                 speedMps = p.speedMps?.takeIf { it.isFinite() && it in 0.0..120.0 },
                 lateralG = p.lateralG?.takeIf { it.isFinite() },
                 longitudinalG = p.longitudinalG?.takeIf { it.isFinite() },
-                pedalPercent = p.pedalPercent?.takeIf { it.isFinite() && it in 0.0..100.0 })
+                pedalPercent = p.pedalPercent?.takeIf { it.isFinite() && it in 0.0..100.0 },
+                rpm = p.rpm?.takeIf { it.isFinite() && it in 0.0..20000.0 },
+                throttlePercent = p.throttlePercent?.takeIf { it.isFinite() && it in 0.0..100.0 },
+                obdSpeedMps = p.obdSpeedMps?.takeIf { it.isFinite() && it in 0.0..120.0 },
+                gearRatio = p.gearRatio?.takeIf { it.isFinite() && it in 0.0..40.0 })
         }
         val grid = (0..(duration / STEP).toInt()).map { atTime(normalized, it * STEP) }.toMutableList()
         if (duration - grid.last().timeSeconds > 1e-8) grid += atTime(normalized, duration)
@@ -232,7 +249,9 @@ object SectorAnalysis {
         return derived.mapIndexed { i, p ->
             p.copy(lateralG = mean(i) { derived[it].lateralG },
                 longitudinalG = mean(i) { derived[it].longitudinalG },
-                pedalPercent = mean(i) { derived[it].pedalPercent })
+                pedalPercent = mean(i) { derived[it].pedalPercent },
+                rpm = mean(i) { derived[it].rpm },
+                throttlePercent = mean(i) { derived[it].throttlePercent })
         }
     }
 
@@ -500,6 +519,22 @@ object SectorAnalysis {
         val combined = if (inside.all { it.lateralG != null && it.longitudinalG != null })
             inside.maxOf { hypot(it.lateralG!!, it.longitudinalG!!) } else null
         val turns = turnIntervals(inside)
+        // Coasting: rolling with no meaningful longitudinal acceleration and
+        // (when the pedal channel exists) no pedal. Judged from GPS motion
+        // alone when the pedal is absent.
+        val coasting = if (inside.any { it.longitudinalG == null }) null else {
+            var total = 0.0
+            for (i in 1 until inside.size) {
+                val a = inside[i - 1]
+                val b = inside[i]
+                if (b.longitudinalG!! in -0.05..0.05 &&
+                    b.pedalPercent?.let { it > 10.0 } != true &&
+                    (b.speedMps ?: 0.0) > 2.0) {
+                    total += b.timeSeconds - a.timeSeconds
+                }
+            }
+            total
+        }
         return SectorMetrics(sector.index, end - start, entry.speedMps, exit.speedMps,
             apex?.speedMps, apex?.distanceMeters, decelEvents?.firstOrNull()?.distanceMeters,
             gasEvents?.firstOrNull()?.distanceMeters,
@@ -509,7 +544,8 @@ object SectorAnalysis {
             gasEvents?.size, meanProgress(gasEvents),
             accelEvents?.size, meanProgress(accelEvents),
             turns?.size, turns?.sumOf { it.second.timeSeconds - it.first.timeSeconds },
-            turns?.maxOfOrNull { it.second.timeSeconds - it.first.timeSeconds })
+            turns?.maxOfOrNull { it.second.timeSeconds - it.first.timeSeconds },
+            coasting, exit.distanceMeters - entry.distanceMeters)
     }
 
     internal fun interpolate(a: TelemetryPoint, b: TelemetryPoint, time: Double): TelemetryPoint {
@@ -525,7 +561,9 @@ object SectorAnalysis {
         return TelemetryPoint(time, mix(a.distanceMeters, b.distanceMeters),
             GeoPoint(mix(a.position.latitude, b.position.latitude), mix(a.position.longitude, b.position.longitude)),
             channel(a.speedMps, b.speedMps), channel(a.lateralG, b.lateralG),
-            channel(a.longitudinalG, b.longitudinalG), channel(a.pedalPercent, b.pedalPercent))
+            channel(a.longitudinalG, b.longitudinalG), channel(a.pedalPercent, b.pedalPercent),
+            channel(a.rpm, b.rpm), channel(a.throttlePercent, b.throttlePercent),
+            channel(a.obdSpeedMps, b.obdSpeedMps), channel(a.gearRatio, b.gearRatio))
     }
 
     private fun atTime(points: List<TelemetryPoint>, time: Double): TelemetryPoint {
