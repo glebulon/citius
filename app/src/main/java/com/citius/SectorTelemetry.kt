@@ -326,7 +326,7 @@ object SectorTelemetry {
         val fixes = mutableListOf<NativeFix>()
         val aligners = alignedSpecs.map { Aligner() }
         val consumedNames = alignedSpecs.flatMap { it.names }.toSet()
-        val conditionValues = LinkedHashMap<String, MutableList<Double>>()
+        val conditionRows = LinkedHashMap<String, MutableList<Pair<Long, Double>>>()
         var lastUtc: Double? = null
         var day = 0.0
         var distance = 0.0
@@ -358,7 +358,7 @@ object SectorTelemetry {
                         }
                     }
                     if (!consumed && channel.isNotEmpty() && channel !in consumedNames) {
-                        conditionValues.getOrPut(channel) { mutableListOf() } += value
+                        conditionRows.getOrPut(channel) { mutableListOf() } += ns to value
                     }
                 }
                 return@forEachRecord
@@ -388,7 +388,17 @@ object SectorTelemetry {
                 obdSpeedMps = aligners[3].at(fix.ns),
                 gearRatio = aligners[4].at(fix.ns))
         }
-        val conditions = LapConditions(conditionValues.mapValues { (_, v) ->
+        // Condition channels are slow rows spanning the whole stint file, so
+        // in a lapping session they must be clipped to this lap's share of the
+        // recording or every lap reports the same first-to-last summary.
+        val nsWindow = if (start != null && finish != null) {
+            val inside = fixes.filter { it.point.timeSeconds in start..finish }
+            if (inside.isEmpty()) null else
+                (inside.first().ns - 2_000_000_000L)..(inside.last().ns + 2_000_000_000L)
+        } else null
+        val conditions = LapConditions(conditionRows.mapValues { (_, rows) ->
+            val v = (nsWindow?.let { w -> rows.filter { it.first in w }.map { it.second } }
+                ?: rows.map { it.second }).ifEmpty { rows.map { it.second } }
             ChannelSummary(v.first(), v.last(), v.max())
         })
         fun boundary(t: Double): TelemetryPoint? {

@@ -126,6 +126,61 @@ describe('computeVideoSync', () => {
     assert.equal(sync.offsetSeconds, 3.25);
   });
 
+  // Event times from the 2026-12-27 (Bluetooth) and 2026-11-14 (Wi-Fi) Ace Pro sessions.
+  const SKI = [
+    { t: 0.204964, kind: 'startCapture', outcome: 'ok' },
+    { t: 2.219331, kind: 'start_isWorking', outcome: 'ok', detail: 'recording=false' },
+    { t: 2.470233, kind: 'start_isWorking', outcome: 'ok', detail: 'recording=true' },
+    { t: 110.087727, kind: 'stopCapture', outcome: 'ok' },
+  ];
+  const stopSync = (over: Partial<Parameters<typeof computeVideoSync>[0]> = {}) =>
+    computeVideoSync({ trailer: TRAILER, probes: [], originElapsedNs: 0, durationSeconds: 108.091317, events: SKI, ...over });
+
+  it('works back from the stop command when no camera clock exists', () => {
+    const sync = stopSync();
+    assert.equal(sync.method, 'stop-event');
+    assert.ok(Math.abs(sync.offsetSeconds - 2.146) < 0.001, `offset ${sync.offsetSeconds}`);
+    assert.equal(sync.uncertaintyMs, 250);
+  });
+
+  it('agrees with the recorded camera clock on the November 14 session', () => {
+    const sync = stopSync({
+      durationSeconds: 41.207833,
+      events: [
+        { t: 0.156475, kind: 'startCapture', outcome: 'ok' },
+        { t: 1.166, kind: 'start_isWorking', outcome: 'ok', detail: 'recording=true' },
+        { t: 42.19, kind: 'stopCapture', outcome: 'ok' },
+      ],
+    });
+    assert.equal(sync.method, 'stop-event');
+    assert.ok(Math.abs(sync.offsetSeconds - 1.1861) < 0.25, `offset ${sync.offsetSeconds}`);
+  });
+
+  it('keeps the start command when the stop time cannot describe this video', () => {
+    const cases: Array<[string, Parameters<typeof stopSync>[0]]> = [
+      ['trimmed, split, or stopped early', { durationSeconds: 60 }],
+      ['longer than the recording', { durationSeconds: 112 }],
+      ['unknown length', { durationKnown: false }],
+      ['no Insta360 trailer', { trailer: null }],
+      ['failed stop', { events: SKI.map(e => e.kind === 'stopCapture' ? { ...e, outcome: 'error' } : e) }],
+      ['no stop', { events: SKI.slice(0, 3) }],
+    ];
+    for (const [name, over] of cases) {
+      const sync = stopSync(over);
+      assert.equal(sync.method, 'start-event', name);
+      assert.equal(sync.offsetSeconds, 0.204964, name);
+    }
+  });
+
+  it('pairs each clip with its own stop command', () => {
+    const later = SKI.map(e => ({ ...e, t: e.t + 200 }));
+    const sync = stopSync({ events: [...SKI, ...later], frame0HintSessionSeconds: 202 });
+    assert.equal(sync.method, 'stop-event');
+    assert.ok(Math.abs(sync.offsetSeconds - 202.146) < 0.001);
+    const missing = stopSync({ events: [...SKI.slice(0, 3), ...later], frame0HintSessionSeconds: 2 });
+    assert.equal(missing.method, 'start-event');
+  });
+
   it('reports method none without trailer, probes, or events', () => {
     const sync = computeVideoSync({
       trailer: null,

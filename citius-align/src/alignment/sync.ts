@@ -62,6 +62,7 @@ export function suggest(log: Log, video: VideoClock): Alignment {
       probes: log.cameraProbes,
       originElapsedNs: log.originElapsedNs,
       durationSeconds: video.duration ?? log.duration,
+      durationKnown: video.duration != null,
       events: log.events,
       frame0HintSessionSeconds:
         frame0UtcMs != null && log.startUtcMs != null
@@ -74,12 +75,16 @@ export function suggest(log: Log, video: VideoClock): Alignment {
         source:
           sync.method === "camera-clock"
             ? "Recorded camera-clock alignment"
-            : "Camera start-event estimate",
+            : sync.method === "stop-event"
+              ? "Camera stop-time estimate"
+              : "Camera start-event estimate",
         confidence: sync.method === "camera-clock" ? "recorded" : "estimate",
         detail:
           sync.method === "camera-clock"
             ? "Mapped through the recorded camera-clock probes."
-            : [...sync.warnings, "This offset uses the camera command acknowledgement, not the first captured frame. Match a visible stop or turn before exporting; the event alone cannot establish frame sync."].join(" "),
+            : sync.method === "stop-event"
+              ? [...sync.warnings, "Estimated from the logged stop command and the video length because the log has no usable camera clock. Recording over the camera's Wi-Fi connection provides one. Match a visible stop or turn before exporting."].join(" ")
+              : [...sync.warnings, "This offset uses the camera command acknowledgement, not the first captured frame. Match a visible stop or turn before exporting; the event alone cannot establish frame sync."].join(" "),
         uncertaintyMs: sync.uncertaintyMs,
       };
   }

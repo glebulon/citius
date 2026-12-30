@@ -9,6 +9,8 @@ export interface SavedProject {
   offset: number;
   source: string;
   referenceUtcMs: number | null;
+  /** User-picked timed run, in video seconds; restored regardless of offset edits. */
+  manualLap?: { startVideo: number; endVideo: number | null } | null;
 }
 export function readProject(text: string): SavedProject {
   const raw = JSON.parse(text);
@@ -53,6 +55,14 @@ export function readProject(text: string): SavedProject {
     throw new Error(
       "Choose a Citius alignment settings JSON with a video and log.",
     );
+  const lap = raw.manualLap;
+  const manualLap =
+    lap &&
+    typeof lap === "object" &&
+    Number.isFinite(lap.startVideo) &&
+    (lap.endVideo == null || Number.isFinite(lap.endVideo))
+      ? { startVideo: lap.startVideo, endVideo: lap.endVideo ?? null }
+      : null;
   return {
     version: 1,
     video,
@@ -60,6 +70,7 @@ export function readProject(text: string): SavedProject {
     offset: raw.offset,
     source: label,
     referenceUtcMs: reference,
+    manualLap,
   };
 }
 export function matches(

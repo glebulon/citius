@@ -117,6 +117,33 @@
             aria-live="polite"
             class="muted"
           ></p>
+          <div class="garmin-import">
+            <div class="garmin-head">
+              <h3>Garmin heart rate</h3>
+              <span class="tag neutral">OPTIONAL</span>
+            </div>
+            <p class="muted field-help">
+              Add your watch's measured wrist heart rate to this log's time
+              frame. Per-second heart rate exists only where the watch was
+              recording an activity; elsewhere the sparser continuous wrist
+              measurements are used. Gaps stay gaps — nothing is filled.
+            </p>
+            <label for="garmin-key">Personal API key</label>
+            <input
+              id="garmin-key"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Paste your Personal API key"
+            />
+            <button id="fetch-hr" class="button button-outline" disabled>
+              Fetch heart rate <span>↓</span>
+            </button>
+            <p id="garmin-status" class="muted field-help" role="status">
+              The key is never saved. It goes only to Garmin, through this
+              local server, because Garmin blocks direct browser requests.
+            </p>
+          </div>
         </section>
         <section class="panel preview-panel" aria-labelledby="preview-title">
           <div class="panel-head">
@@ -191,25 +218,53 @@
             ><strong id="reading" class="mono">—</strong
             ><span id="telemetry-time" class="mono muted">—</span>
           </div>
-          <div class="chart-wrap" id="chart-wrap">
-            <svg
-              id="chart"
-              viewBox="0 0 1000 140"
-              preserveAspectRatio="none"
-              role="img"
-              aria-label="Telemetry trace. Click a recorded event to align it to the paused video."
-            >
-              <path class="chart-grid" d="M0 25H1000M0 70H1000M0 115H1000" />
-              <path id="trace" d="" />
-              <path id="cursor" d="" />
-            </svg>
-            <p id="chart-empty">Your recorded data will appear here.</p>
-          </div>
-          <div class="chart-foot mono">
-            <span id="chart-start">—</span
-            ><span id="chart-note"
-              >Gaps stay missing. Values are never held.</span
-            ><span id="chart-end">—</span>
+          <div class="chart-body">
+            <div>
+              <div class="chart-wrap" id="chart-wrap">
+                <svg
+                  id="chart"
+                  viewBox="0 0 1000 140"
+                  preserveAspectRatio="none"
+                  role="img"
+                  aria-label="Telemetry trace. Click a recorded event to align it to the paused video."
+                >
+                  <path class="chart-grid" d="M0 25H1000M0 70H1000M0 115H1000" />
+                  <path id="trace" d="" />
+                  <path id="lap-line-start" class="lap-line lap-start" d="" />
+                  <path id="lap-line-end" class="lap-line lap-end" d="" />
+                  <path id="cursor" d="" />
+                </svg>
+                <p id="chart-empty">Your recorded data will appear here.</p>
+              </div>
+              <div class="chart-foot mono">
+                <span id="chart-start">—</span
+                ><span id="chart-note"
+                  >Gaps stay missing. Values are never held.</span
+                ><span id="chart-end">—</span>
+              </div>
+            </div>
+            <div>
+              <div class="map-wrap">
+                <svg
+                  id="map"
+                  viewBox="0 0 320 200"
+                  role="img"
+                  aria-label="Recorded GPS path with the position at the current video frame."
+                >
+                  <path id="map-path" d="" />
+                  <path id="map-scale" d="" />
+                  <g id="map-marker" hidden>
+                    <path id="map-heading" d="M0 -13L5 -5H-5Z" />
+                    <circle r="5" />
+                  </g>
+                </svg>
+                <p id="map-empty">Your GPS path will appear here.</p>
+              </div>
+              <div class="chart-foot mono">
+                <span id="map-scale-label">—</span
+                ><span id="map-status">North up</span>
+              </div>
+            </div>
           </div>
         </section>
         <section class="panel timing-panel" aria-labelledby="timing-title">
@@ -287,6 +342,24 @@
               Use suggestion
             </button>
           </div>
+          <div class="lap-controls">
+            <div class="lap-buttons">
+              <button id="lap-start" class="button button-outline" disabled>
+                ⚑ Start timed run here
+              </button>
+              <button id="lap-end" class="button button-outline" disabled>
+                ⚐ End timed run here
+              </button>
+              <button id="lap-clear" class="text-button" disabled>
+                Clear
+              </button>
+            </div>
+            <p id="lap-status" class="muted field-help" role="status">
+              No manual timing. Sessions without a start/finish gate can time a
+              run from this paused frame; CSV/FIT/GPX exports begin Lap 1 at
+              the chosen start.
+            </p>
+          </div>
           <div class="timing-footer">
             <button id="reset-offset" class="text-button">
               Align file starts (0 s)
@@ -318,11 +391,6 @@
             <option value="gpx">GPX — GPS track (.gpx)</option>
             <option value="csv">RaceRender CSV (.csv)</option>
           </select>
-          <p id="format-help" class="field-help">
-            FIT with native acceleration fields. Display in Insta360 Studio has
-            not been verified. GPX exports GPS tracks; Studio did not display
-            its acceleration extensions in testing.
-          </p>
           <label for="export-clock"
             >Video frame zero <span class="muted">/ UTC</span></label
           ><input
@@ -390,7 +458,7 @@
       <footer class="footer">
         <span
           >CITIUS ALIGN
-          <span class="muted">/ timing, without the guesswork</span></span
+          <span class="muted"> timing, without the guesswork</span></span
         ><span
           >CSV · FIT · GPX <span class="footer-dot">·</span> Browser-based &
           local</span

@@ -24,7 +24,7 @@ export interface Log {
   /** Seconds east of UTC sent with `setLocalTime`, when logged by Citius. */
   cameraTimeZoneSeconds?: number | null;
   originElapsedNs: number;
-  events: Array<{ t: number; kind: string }>;
+  events: import("../data/videoSyncCore.ts").CameraEvent[];
 }
 export interface VideoClock {
   utcMs: number | null;
@@ -52,6 +52,8 @@ export interface ExportSettings {
   speedUnit?: "mph" | "m/s";
   alignmentEvidence?: import("./motion.ts").MotionMatch | null;
   editorCorrection?: { application:string; delaySeconds:number; syncInputSeconds:number; referenceSeconds:number };
+  /** User-picked timed lap in telemetry seconds; overrides source-file laps. */
+  manualLaps?: import("../data/laps.ts").LapTiming[] | null;
 }
 export type ExportFormat = "gpx" | "fit" | "csv";
 export function channel(

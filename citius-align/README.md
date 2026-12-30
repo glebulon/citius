@@ -22,12 +22,17 @@ it does not accept your files. Parsing and conversion run in a browser worker.
    embedded FIT `video_time_s` take priority. For supported Insta360 and GoPro
    (`gpmd` / `GoPro MET`) files the worker also matches camera gyroscope turns
    to GPS heading changes automatically, ahead of camera-command and wall-clock
-   estimates. A `MOTION MATCH` reports correlation, agreement across separate
+   estimates. Without either, an Insta360 original is placed by its logged stop
+   command and video length (about ±0.25 s). A `MOTION MATCH` reports correlation, agreement across separate
    time windows, and timing uncertainty.
 3. Pause on a recognizable turn, start, or stop. Click the matching event on the
    telemetry trace, or adjust the offset:
    - **Video ahead of telemetry → increase (+)** to show later readings sooner.
    - **Video behind telemetry → decrease (−)** to show earlier readings.
+
+   The GPS path beside the trace shows the recorded position and heading at the
+   current frame. It is drawn from the log alone, with no map tiles or network
+   requests, and the marker disappears where no nearby fixes were recorded.
 4. Choose GPX, FIT, or CSV and download the corrected log. Download the separate
    sync report for the exact settings, preserved channels, and limitations.
 5. Save alignment settings to return later. Opening settings requires reselecting
@@ -37,6 +42,44 @@ it does not accept your files. Parsing and conversion run in a browser worker.
 
 Example: a turn at video 10 seconds and telemetry 12 seconds needs **+2 s**.
 If its telemetry is at 8 seconds, use **−2 s**.
+
+## Garmin heart rate (optional)
+
+The import panel can add your watch's measured wrist heart rate to the log's
+time frame. Paste a [Garmin Personal API
+key](https://connect.garmin.com/app/settings/personalApiToken) and choose
+**Fetch heart rate**. The key is never saved; it is exchanged for a 24-hour
+token, held in memory only, and both go only to Garmin.
+
+Garmin's API does not allow cross-origin browser requests (verified: preflight
+and credentialed fetches fail from any web page), so the app calls it through
+the local dev/preview server at the same-origin `/garmin-api` prefix, which
+forwards requests verbatim and logs nothing. This feature needs `npm run dev`
+or `npm run preview`; a statically hosted copy has nowhere to forward the
+request.
+
+Two measured sources are combined, never merged in overlapping time:
+
+- **Recorded activities** overlapping the log are downloaded
+  (`/download-service/files/activity/{id}`) and contribute their per-second
+  heart-rate records. This is the only source of dense heart rate; a
+  3-minute race window yields about 180 samples if the watch was recording.
+- **Continuous wrist heart rate** (`/wellness-service/wellness/dailyHeartRate`,
+  typically minute-level spacing) fills the rest of the window.
+
+Because the API's dates are user-local calendar days and the timezone is
+unknown, requests are widened by one day on each side and samples are filtered
+to the exact recorded window afterwards. Activity samples win where both
+sources exist (same wrist sensor, denser recording). Gaps stay gaps; nothing
+is interpolated, held, or filled. If the log already contains heart-rate
+samples, nothing is overwritten.
+
+Exports carry the samples at their own recorded timestamps: FIT writes native
+`heart_rate` record fields (readable by VIRB Edit; Insta360 Studio display is
+unverified), RaceRender CSV adds a `Heart Rate (bpm)` column with blanks where
+no measurement exists, and GPX writes standards-compliant `gpxtpx:hr` only
+where a sample shares a track point's exact time (rare for asynchronous wrist
+measurements) plus every sample in the lossless `citius:channels` extension.
 
 ## Timing and compatibility
 
@@ -71,6 +114,14 @@ saved separately in the `-editor` exports and settings. It is not a general
 correction for other sessions. Initial 163 ms peak statistics understated absolute
 accuracy because GPS course filtering and editor delay were not included.
 See `test/video-motion.test.ts` for the local regression.
+
+The stop-time estimate is `stopCapture + 0.15 s − video length`. It is used only
+when camera-clock and motion alignment are unavailable, and only if it falls
+between `startCapture` and shortly after the camera first reported recording.
+Trimmed or split videos and recordings the camera ended itself fail that check
+and use the start command. The 0.15 s stop delay is approximate: the one session
+with a camera-clock reference (Ace Pro, November 14) measured 0.20 s. GoPro logs
+its stop event after a blocking call, so it is excluded.
 
 GPX/FIT need the UTC timestamp your destination editor assigns to video frame
 zero. The editable clock initially uses MP4/MOV creation metadata as an estimate.

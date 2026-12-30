@@ -87,6 +87,31 @@ it('does not invent a timing start from staging lap labels',()=>{
   assert.equal(fit.messages.lapMesgs?.length ?? 0,0);
 });
 
+it('times a manually picked run start/finish from Lap 1, overriding source laps',()=>{
+  const manual={...settings,manualLaps:[{index:1,start:5,end:15}]};
+  const text=new TextDecoder().decode(exportLog(input,manual,'csv').bytes);
+  assert.match(text,/# Lap 0: 00:00:05.000/);
+  assert.match(text,/# Lap 1: 00:00:10.000/);
+  const csv=readCsv(text);
+  assert.equal(csv.records.find(r=>r.Time==='4.000000000')!.Lap,'1');
+  assert.equal(csv.records.find(r=>r.Time==='4.000000000')!['Lap Time'],'0.000000');
+  assert.equal(csv.records.find(r=>r.Time==='9.000000000')!['Lap Time'],'5.000000');
+  assert.equal(csv.records.find(r=>r.Time==='-1.000000000')!.Lap,'0');
+  assert.equal(csv.records.find(r=>r.Time==='-1.000000000')!['Lap Time'],'');
+  const fit=new Decoder(Stream.fromByteArray(exportLog(input,manual,'fit').bytes)).read();
+  assert.deepEqual(fit.errors,[]);
+  assert.equal(fit.messages.lapMesgs!.length,1);
+  assert.equal(fit.messages.lapMesgs![0].totalElapsedTime,10);
+  const gpx=parseLog('manual.gpx',exportLog(input,manual,'gpx').bytes);
+  assert.equal(gpx.laps!.length,1);
+  assert.ok(Math.abs(gpx.laps![0].start-5)<1e-6);
+});
+it('runs an open-ended manual lap to the end of the recording',()=>{
+  const manual={...settings,manualLaps:[{index:1,start:5,end:null}]};
+  const text=new TextDecoder().decode(exportLog(input,manual,'csv').bytes);
+  const csv=readCsv(text);
+  assert.equal(csv.records.at(-1)!['Lap Time'],'15.000000');
+});
 it('keeps the authoritative GPS duration when clock retiming slightly stretches the sample axis',()=>{
   const log={...input,laps:[{index:1,start:2.25,end:12.75,duration:10.5007}]};
   const text=new TextDecoder().decode(exportLog(log,settings,'csv').bytes);

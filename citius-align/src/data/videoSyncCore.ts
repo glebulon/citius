@@ -11,10 +11,17 @@
 import { suggestStartOffset } from "../core/timeline.ts";
 import type { CameraProbe, Session } from "./session.ts";
 
+export interface CameraEvent {
+  t: number;
+  kind: string;
+  outcome?: string;
+  detail?: string;
+}
+
 export interface VideoSync {
   /** Session time (seconds) shown at video frame 0. */
   offsetSeconds: number;
-  method: "camera-clock" | "start-event" | "none";
+  method: "camera-clock" | "stop-event" | "start-event" | "none";
   uncertaintyMs: number | null;
   firstFrameUs: number | null;
   /** Camera wall clock (UTC ms) at video frame 0, from the trailer; null when absent. */
@@ -30,7 +37,9 @@ export interface VideoSyncInput {
   /** Session time origin on the phone clock (Session.originElapsedNs). */
   originElapsedNs: number;
   durationSeconds: number;
-  events?: ReadonlyArray<{ t: number; kind: string }>;
+  /** False when durationSeconds is a stand-in rather than the video's own length. */
+  durationKnown?: boolean;
+  events?: ReadonlyArray<CameraEvent>;
   /** Session-time estimate (s) of video frame 0; picks the nearest start event. */
   frame0HintSessionSeconds?: number | null;
 }
@@ -39,6 +48,47 @@ export interface VideoSyncInput {
 const FIT_TOLERANCE_US = 2e6;
 /** Phase-best probes must span this much elapsed time for a drift fit. */
 const DRIFT_FIT_MIN_SPAN_NS = 30e9;
+/**
+ * Approximate time an Insta360 keeps recording after stopCapture returns. The
+ * one session with a camera-clock reference (Ace Pro, 2026-11-14) measured 0.20 s;
+ * the RECORD_SAVE callback on 2026-12-27 came 0.15 s after the command.
+ */
+const STOP_DELAY_SECONDS = 0.15;
+const STOP_UNCERTAINTY_SECONDS = 0.25;
+/** Latest plausible first frame after startCapture when no recording=true was logged. */
+const MAX_START_DELAY_SECONDS = 5;
+
+/**
+ * Work back from the logged stop command by the video's length. Returns null
+ * unless the result falls between the start command and the camera's recording
+ * confirmation, which rejects trimmed or split videos and early camera stops.
+ */
+export function estimateFromStop(
+  events: ReadonlyArray<CameraEvent>,
+  startSeconds: number,
+  durationSeconds: number,
+): number | null {
+  if (!(durationSeconds > 0) || !Number.isFinite(durationSeconds)) return null;
+  const after = (kind: string) =>
+    events.filter((e) => e.kind === kind && e.t > startSeconds);
+  const nextStart = Math.min(...after("startCapture").map((e) => e.t));
+  const stop = Math.min(
+    ...after("stopCapture")
+      .filter((e) => e.outcome !== "error")
+      .map((e) => e.t),
+  );
+  if (!Number.isFinite(stop) || stop > nextStart) return null;
+  const confirmed = Math.min(
+    ...after("start_isWorking")
+      .filter((e) => e.t < stop && /recording=true/.test(e.detail ?? ""))
+      .map((e) => e.t),
+  );
+  const latest = Number.isFinite(confirmed)
+    ? confirmed + STOP_UNCERTAINTY_SECONDS
+    : startSeconds + MAX_START_DELAY_SECONDS;
+  const offset = stop + STOP_DELAY_SECONDS - durationSeconds;
+  return offset >= startSeconds && offset <= latest ? offset : null;
+}
 
 /**
  * Resolve the sync offset from already-loaded data. Pure; unit tests feed
@@ -62,6 +112,19 @@ export function computeVideoSync(input: VideoSyncInput): VideoSync {
       ? suggestStartOffset(input.events, undefined, input.frame0HintSessionSeconds)
       : null;
     if (hint) {
+      // Only Insta360 originals have this trailer. GoPro stop events are logged
+      // after a ~1.3 s blocking call, so they do not mark the end of the video.
+      const stopOffset =
+        input.trailer != null && input.durationKnown !== false
+          ? estimateFromStop(input.events!, hint.offsetSeconds, input.durationSeconds)
+          : null;
+      if (stopOffset != null)
+        return {
+          ...base,
+          offsetSeconds: stopOffset,
+          method: "stop-event",
+          uncertaintyMs: STOP_UNCERTAINTY_SECONDS * 1000,
+        };
       warnings.push(`falling back to ${hint.from}; offset is approximate`);
       return {
         ...base,

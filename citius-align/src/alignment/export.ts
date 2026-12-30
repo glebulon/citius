@@ -46,8 +46,9 @@ export function report(
     warnings: log.warnings,
     videoDuration: settings.videoDuration ?? null,
     csvLayout: format === "csv" ? "RaceRender" : null,
-    lapTiming: (log.laps ?? []).map(lap => ({...lap, startVideoSeconds:lap.start-settings.offset,
+    lapTiming: lapsOf(log, settings).map(lap => ({...lap, startVideoSeconds:lap.start-settings.offset,
       finishVideoSeconds:lap.end == null ? null:lap.end-settings.offset})),
+    manualLapTiming: settings.manualLaps != null,
     accelerationSigns: "Positive longitudinal = speeding up; negative = braking. Positive lateral = turning right; negative = turning left. These are vehicle motion accelerations, not occupant inertial forces.",
     csvAccelerationFields: format === "csv" ? {
       X: {channel:"accel.longitudinal",meaning:"Forward acceleration / braking",readableAlias:"Acceleration / braking (g)",unit:"g"},
@@ -59,6 +60,7 @@ export function report(
     editorSupport: {
       gpxAcceleration: "Garmin gpxacc:AccelerationExtension in g (z is an unmeasured 0 g, required by the schema) plus Citius m/s2 extensions. VIRB Edit's GMetrixConverter lists eAcceleration for it; Insta360 Studio does not display it.",
       fitAcceleration: "Calibrated X/Y in g plus raw X/Y/Z counts and a 3D sensor calibration message (z is an unmeasured 0 g). VIRB Edit's GMetrixConverter lists eAcceleration for it; Insta360 Studio display is not verified.",
+      heartRate: "Measured heart rate is written at its own recorded timestamps. FIT carries it as native heart rate, which VIRB Edit reads; Insta360 Studio FIT heart-rate display is not verified. GPX writes standards-compliant gpxtpx:hr only where a heart-rate sample shares a track point's exact time (rare for asynchronous wrist measurements); the lossless citius:channels extension always keeps every sample.",
       displayUnits: "Controlled by the destination dashboard, not GPX/FIT numeric units. Insta360 Studio uses measureUnit=british for Imperial.",
     },
     acceleration: "Recorded acceleration; Citius GPS acceleration is GPS-derived, not an IMU measurement. FIT maps longitudinal to X and lateral to Y in g; Z remains absent. GPX acceleration uses Citius extensions and may be ignored by editors.",
@@ -98,6 +100,7 @@ export function exportLog(
 }
 const epoch = (t: number, s: ExportSettings) =>
   (s.referenceUtcMs ?? NaN) + (t - s.offset) * 1000;
+const lapsOf = (log: Log, s: ExportSettings) => s.manualLaps ?? log.laps ?? [];
 const measured = (log: Log, s: ExportSettings) =>
   log.channels.filter((c) => !c.id.startsWith("derived.")).map(c => {
     if (s.videoDuration == null) return c;
@@ -176,9 +179,13 @@ function gpx(log: Log, s: ExportSettings): string {
     if (lonA != null && latA != null)
       lines.push(`<gpxacc:AccelerationExtension><gpxacc:accel offset="0" x="${lonA / 9.80665}" y="${latA / 9.80665}" z="0"/></gpxacc:AccelerationExtension>`);
     const speed = recorded(channels.find(c => c.id === "gps.speed"), t, ordinal),
-      heading = recorded(channels.find(c => c.id === "gps.heading"), t, ordinal);
-    if (speed != null || heading != null) {
+      heading = recorded(channels.find(c => c.id === "gps.heading"), t, ordinal),
+      hr = recorded(channels.find(c => c.id === "fitness.heart_rate"), t, ordinal),
+      cad = recorded(channels.find(c => c.id === "fitness.cadence"), t, ordinal);
+    if (speed != null || heading != null || hr != null || cad != null) {
       lines.push("<gpxtpx:TrackPointExtension>");
+      if (hr != null) lines.push(`<gpxtpx:hr>${hr}</gpxtpx:hr>`);
+      if (cad != null) lines.push(`<gpxtpx:cad>${cad}</gpxtpx:cad>`);
       if (speed != null) lines.push(`<gpxtpx:speed>${speed}</gpxtpx:speed>`);
       if (heading != null) lines.push(`<gpxtpx:course>${heading}</gpxtpx:course>`);
       lines.push("</gpxtpx:TrackPointExtension>");
@@ -207,13 +214,13 @@ function gpx(log: Log, s: ExportSettings): string {
     lines.push("</citius:channel>");
   }
   lines.push("</citius:channels>");
-  const laps=(log.laps ?? []).map(lap=>`<citius:lap index="${lap.index}" start_ms="${epoch(lap.start,s)}"${lap.duration == null ? "":` duration_s="${lap.duration}"`}${lap.end == null ? "":` end_ms="${epoch(lap.end,s)}"`}/>`).join("");
+  const laps=lapsOf(log,s).map(lap=>`<citius:lap index="${lap.index}" start_ms="${epoch(lap.start,s)}"${lap.duration == null ? "":` duration_s="${lap.duration}"`}${lap.end == null ? "":` end_ms="${epoch(lap.end,s)}"`}/>`).join("");
   if(laps) lines.push(`<citius:laps>${laps}</citius:laps>`);
   lines.push("</extensions></gpx>");
   return lines.join("\n");
 }
 function csv(log: Log, s: ExportSettings): string {
-  const channels = measured(log, s), laps = log.laps ?? [];
+  const channels = measured(log, s), laps = lapsOf(log, s);
   const rows = sampleRows(channels);
   const within = (t: number) => s.videoDuration == null || t >= s.offset && t <= s.offset+s.videoDuration;
   for (const lap of laps) for (const t of [lap.start, lap.end])
@@ -223,6 +230,7 @@ function csv(log: Log, s: ExportSettings): string {
   const names: Record<string,string> = {
     "gps.latitude":"Latitude", "gps.longitude":"Longitude", "gps.altitude":"Altitude",
     "gps.heading":"Heading", "gps.satellites":"Satellites", "gps.hdop":"HDOP",
+    "fitness.heart_rate":"Heart Rate (bpm)", "fitness.cadence":"Cadence (rpm)", "fitness.power":"Power (W)",
   };
   for (const c of channels) {
     if (c.id === "gps.speed") fields.push({name:s.speedUnit === "m/s" ? "Speed (m/s)":"MPH",id:c.id,factor:s.speedUnit === "m/s" ? 1:1/.44704});
@@ -413,7 +421,7 @@ function fit(log: Log, s: ExportSettings): Uint8Array {
     totalElapsedTime: (endMs - startMs) / 1000,
     totalTimerTime: (endMs - startMs) / 1000,
   };
-  const laps=(log.laps ?? []).filter(lap=>lap.end!=null);
+  const laps=lapsOf(log,s).filter(lap=>lap.end!=null);
   for (const lap of laps) write(Profile.MesgNum.LAP,{
     timestamp:stamp(epoch(lap.end!,s)), startTime:stamp(epoch(lap.start,s)),
     totalElapsedTime:lapDuration(lap),totalTimerTime:lapDuration(lap),

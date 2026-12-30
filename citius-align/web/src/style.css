@@ -55,7 +55,7 @@ button:not(:disabled):active {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 0 max(30px, calc((100vw - 1376px) / 2));
+  padding: 0 clamp(20px, 3vw, 48px);
   border-bottom: 1px solid var(--edge);
 }
 .brand {
@@ -100,9 +100,10 @@ button:not(:disabled):active {
   box-shadow: 0 0 0 4px var(--accent-soft);
 }
 main {
-  max-width: 1436px;
-  padding: 40px 30px 0;
+  width: 100%;
+  padding: 40px clamp(20px, 3vw, 48px) 0;
   margin: auto;
+  box-sizing: border-box;
 }
 .intro {
   display: flex;
@@ -191,6 +192,12 @@ h1 > span {
 }
 .preview-panel {
   grid-area: preview;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+}
+.preview-panel .video-stage {
+  flex: 1;
 }
 .chart-panel {
   grid-area: chart;
@@ -198,6 +205,12 @@ h1 > span {
 .timing-panel {
   grid-area: timing;
   min-width: 0;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+}
+.timing-panel .timing-footer {
+  margin-top: auto;
 }
 .export-panel {
   grid-area: export;
@@ -422,8 +435,40 @@ h1 > span {
   margin-left: auto;
   font-size: 10px;
 }
+.chart-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
+}
+.chart-body > div + div {
+  margin-left: -22px;
+}
+.map-wrap {
+  height: 200px;
+  margin: 0 22px;
+  position: relative;
+  background: var(--inset);
+  border-radius: 4px;
+}
+.map-wrap svg {
+  width: 100%;
+  height: 100%;
+}
+#map-path,
+#map-scale {
+  stroke: var(--muted);
+  fill: none;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+#map-marker {
+  fill: var(--accent);
+  stroke: var(--inset);
+  stroke-width: 1;
+}
 .chart-wrap {
-  height: 115px;
+  height: 200px;
   margin: 0 22px;
   position: relative;
   background: var(--inset);
@@ -454,7 +499,8 @@ h1 > span {
   stroke-dasharray: 4 4;
   vector-effect: non-scaling-stroke;
 }
-#chart-empty {
+#chart-empty,
+#map-empty {
   position: absolute;
   inset: 30% 0;
   text-align: center;
@@ -1080,6 +1126,12 @@ input[aria-invalid="true"] {
   .chart-panel {
     width: 100%;
   }
+  .chart-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .chart-body > div + div {
+    margin-left: 0;
+  }
   .timing-panel {
     width: 100%;
   }
@@ -1198,10 +1250,10 @@ input[aria-invalid="true"] {
 
 /* Readable secondary copy and a preview that leaves room for alignment tools. */
 .video-stage {
-  max-height: 420px;
+  max-height: clamp(360px, 52vh, 640px);
 }
 .video-stage video {
-  max-height: 420px;
+  max-height: clamp(360px, 52vh, 640px);
 }
 .field-help,
 .compatibility,
@@ -1269,4 +1321,62 @@ input[aria-invalid="true"] {
   .timing-panel .panel-head {
     flex-wrap: wrap;
   }
+}
+
+.lap-controls {
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line, rgba(128, 128, 128, 0.25));
+}
+.lap-buttons {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.lap-line {
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.lap-start {
+  stroke: #2f9e44;
+}
+.lap-end {
+  stroke: #e03131;
+}
+
+.garmin-import {
+  border-top: 1px solid var(--edge-soft);
+  margin: 6px 20px 18px;
+  padding-top: 14px;
+}
+.garmin-import .garmin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+.garmin-import h3 {
+  font-size: 12px;
+  font-weight: 700;
+  margin: 0;
+}
+.garmin-import label {
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  margin-top: 4px;
+  margin-bottom: 7px;
+}
+.garmin-import input {
+  width: 100%;
+  font: 10px var(--mono);
+  padding: 10px;
+}
+.garmin-import .button {
+  width: 100%;
+  margin-top: 10px;
+}
+.garmin-import #garmin-status:empty {
+  display: none;
 }

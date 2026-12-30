@@ -36,3 +36,20 @@ presets, canvas rendering, or MP4 burn-in.
   service adapter should use the same in-memory core.
 - Verify output formats with independent decoders where possible. Do not claim
   universal editor compatibility based only on successful serialization.
+
+## Garmin Personal API heart rate
+
+- `src/alignment/garmin.ts`: pure conversion/blending logic plus an
+  injectable-fetch client. `web/src/main.ts` orchestrates network + status;
+  the worker owns the log and applies `addHeartRateToLog` (action
+  `add-heart-rate`) so exports see the channel.
+- The API has no CORS support (verified from a real browser); requests go
+  through the `/garmin-api` dev/preview proxy in `vite.config.ts`. Never log
+  or persist keys/tokens; they live in memory only.
+- Per-second heart rate exists only inside recorded activities (downloaded
+  FITs); `dailyHeartRate` continuous wrist data is sparse and fills the rest.
+  Activity samples win in overlap; never merge, interpolate, or fill.
+- Garmin `date` parameters are user-local calendar dates; widen UTC windows
+  by ±1 day and filter samples to the exact window.
+- `output/fetch-garmin-spec.mjs` re-extracts the OpenAPI spec from Garmin's
+  Swagger page bundle into `output/` when endpoints need re-checking.

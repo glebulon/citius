@@ -11,11 +11,24 @@ import {
 } from "../../src/alignment/model.ts";
 import { readVideoClock } from "../../src/alignment/video.ts";
 import { resolveVideoUtc, suggest } from "../../src/alignment/sync.ts";
+import { gpsPath, type GpsPath } from "../../src/alignment/path.ts";
 import {
   readProject,
   matches,
   type SavedProject,
 } from "../../src/alignment/project.ts";
+import {
+  garminClient,
+  utcDatesForWindow,
+  parseDailyHeartRate,
+  parseOverlappingActivities,
+  mergeHeartRateSamples,
+  heartRateFromFit,
+  extractActivityFit,
+  normalizeApiKey,
+  blendHeartRate,
+  type HeartRateSample,
+} from "../../src/alignment/garmin.ts";
 
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
@@ -78,10 +91,20 @@ let videoUrl = "",
   chartStart = 0,
   chartEnd = 1,
   chartLast = -Infinity,
+  map: GpsPath | null = null,
   clockCustom = false;
 let pendingProject: SavedProject | null = null,
   projectApplied = false;
+/** User-picked timed run, in video seconds; null when untimed. */
+let lapStartVideo: number | null = null,
+  lapEndVideo: number | null = null;
 let motionBusy = false, motionGeneration = 0;
+/** Access token for the Garmin API, held in memory only, keyed by the exact
+ * key that produced it. Neither the key nor the token is ever persisted. */
+let garminAuth: { key: string; token: string } | null = null,
+  hrBusy = false;
+const garminHint =
+  "The key is never saved. It goes only to Garmin, through this local server, because Garmin blocks direct browser requests.";
 const error = (value: unknown) => {
   text("error-text", value instanceof Error ? value.message : String(value));
   el("error").hidden = false;
@@ -114,6 +137,16 @@ const settings = (): ExportSettings => ({
   videoDuration: clock.duration,
   speedUnit: "mph",
   alignmentEvidence: source === "Automatic motion alignment" ? clock.motion : null,
+  manualLaps:
+    lapStartVideo == null
+      ? null
+      : [
+          {
+            index: 1,
+            start: lapStartVideo + offset,
+            end: lapEndVideo == null ? null : lapEndVideo + offset,
+          },
+        ],
 });
 const fileInfo = (f: File) =>
   `${(f.size / 1024 / 1024).toFixed(1)} MB · ${f.name.split(".").at(-1)?.toUpperCase()}`;
@@ -143,6 +176,8 @@ function updateAvailability() {
     !ready || !utcReady || (format() === "gpx" && !hasGPS);
   el<HTMLButtonElement>("download-report").disabled = !ready;
   el<HTMLButtonElement>("save-project").disabled = !ready;
+  el<HTMLButtonElement>("fetch-hr").disabled =
+    !log || busy || hrBusy || el<HTMLInputElement>("garmin-key").value.trim() === "";
   el("step-import").classList.toggle("current", !log || !videoFile);
   el("step-align").classList.toggle("current", !!log && !!videoFile);
   el("step-export").classList.toggle("current", ready && utcReady);
@@ -165,6 +200,7 @@ function updateAvailability() {
                     ? "Ready. Video motion and GPS turns matched automatically."
                     : "Ready. Confirm a matching event before downloading.",
     );
+  updateLapUi();
 }
 function setOffset(value: number, label: string, writeInput = true) {
   offset = value;
@@ -304,6 +340,10 @@ function tryProject(): boolean {
     pendingProject.offset,
     `Saved alignment · ${pendingProject.source}`,
   );
+  lapStartVideo = pendingProject.manualLap?.startVideo ?? null;
+  lapEndVideo = pendingProject.manualLap?.endVideo ?? null;
+  renderLapLines();
+  updateLapUi();
   text(
     "project-notice",
     `Restored your saved offset (${signed(pendingProject.offset)} s) and export clock.`,
@@ -328,9 +368,12 @@ async function openLog(file: File) {
   chartChannel = undefined;
   el("trace").setAttribute("d", "");
   el("cursor").setAttribute("d", "");
+  map = null;
+  drawMap();
   el<HTMLSelectElement>("channel").disabled = true;
   if (!pendingProject) setOffset(0, "File starts (0 s)");
   clearError();
+  text("garmin-status", garminHint);
   text("log-name", file.name);
   text("log-file-meta", fileInfo(file));
   text("log-progress", "Reading and validating telemetry…");
@@ -361,6 +404,8 @@ async function openLog(file: File) {
     select.disabled = false;
     select.value =
       log.channels.find((c) => c.id === "gps.speed")?.id ?? log.channels[0].id;
+    map = gpsPath(log, 320, 200);
+    drawMap();
     selectChannel();
     text("sample-count", log.samples.toLocaleString());
     text("channel-count", String(log.channels.length));
@@ -403,6 +448,11 @@ async function openVideo(file: File) {
   clockCustom = false;
   clockInput.value = "";
   clearError();
+  if (!pendingProject) {
+    lapStartVideo = null;
+    lapEndVideo = null;
+    renderLapLines();
+  }
   video.pause();
   if (videoUrl) URL.revokeObjectURL(videoUrl);
   videoUrl = URL.createObjectURL(file);
@@ -521,7 +571,39 @@ function drawTrace() {
   text("chart-start", fmt(chartStart));
   text("chart-end", fmt(chartEnd));
 }
+function drawMap() {
+  el("map-path").setAttribute("d", map?.d ?? "");
+  el("map-empty").hidden = !!map;
+  text(
+    "map-empty",
+    log ? "No GPS positions in this log." : "Your GPS path will appear here.",
+  );
+  // Largest round distance that spans at most a third of the map.
+  const scale = map?.pixelsPerMetre ?? 0,
+    metres = scale
+      ? [5000, 2000, 1000, 500, 200, 100, 50, 20, 10, 5].find(
+          (m) => m * scale <= 107,
+        )
+      : undefined;
+  el("map-scale").setAttribute(
+    "d",
+    metres ? `M8,186v6h${metres * scale}v-6` : "",
+  );
+  text("map-scale-label", metres ? `Scale bar ${metres} m` : "—");
+  renderMarker();
+}
+function renderMarker() {
+  const p = map?.locate(videoTime + offset),
+    marker = el("map-marker");
+  marker.toggleAttribute("hidden", !p);
+  text("map-status", map && !p ? "No GPS at this frame" : "North up");
+  if (!p) return;
+  marker.setAttribute("transform", `translate(${p.x},${p.y})`);
+  el("map-heading").toggleAttribute("hidden", p.heading == null);
+  el("map-heading").setAttribute("transform", `rotate(${p.heading ?? 0})`);
+}
 function renderFrame() {
+  renderMarker();
   text("video-time", fmt(videoTime));
   const t = videoTime + offset;
   text(
@@ -551,6 +633,35 @@ function renderFrame() {
       ? `M${position},0V140`
       : "",
   );
+  renderLapLines();
+}
+function lapLineAt(videoSeconds: number | null): string {
+  if (videoSeconds == null) return "";
+  const telemetry = videoSeconds + offset;
+  const x = ((telemetry - chartStart) / (chartEnd - chartStart)) * 1000;
+  return Number.isFinite(x) && x >= 0 && x <= 1000 ? `M${x},0V140` : "";
+}
+function renderLapLines() {
+  el("lap-line-start").setAttribute("d", lapLineAt(lapStartVideo));
+  el("lap-line-end").setAttribute("d", lapLineAt(lapEndVideo));
+}
+function updateLapUi() {
+  const hasVideo = !!videoFile && clock.duration != null;
+  el<HTMLButtonElement>("lap-start").disabled = !hasVideo;
+  el<HTMLButtonElement>("lap-end").disabled = !hasVideo || lapStartVideo == null;
+  el<HTMLButtonElement>("lap-clear").disabled = lapStartVideo == null;
+  const status = el("lap-status");
+  if (lapStartVideo == null) {
+    status.classList.add("muted");
+    status.textContent =
+      "No manual timing. Sessions without a start/finish gate can time a run from this paused frame; CSV/FIT/GPX exports begin Lap 1 at the chosen start.";
+  } else {
+    const end = lapEndVideo == null ? "open-ended" : `${fmt(lapEndVideo)} video`;
+    const duration =
+      lapEndVideo == null ? "" : ` · ${fmt(lapEndVideo - lapStartVideo)} long`;
+    status.classList.remove("muted");
+    status.textContent = `Timed run starts at ${fmt(lapStartVideo)} video time (${end}${duration}). Exports write Lap 0 before it and Lap 1 from it.`;
+  }
 }
 el("chart").addEventListener("click", (event) => {
   if (!log || !videoFile) return;
@@ -724,8 +835,166 @@ async function exportFile(reportOnly = false) {
     }
   }
 }
+async function fetchHeartRate() {
+  if (!log || busy || hrBusy) return;
+  const apiKey = normalizeApiKey(el<HTMLInputElement>("garmin-key").value) ?? "";
+  const status = (message: string) => text("garmin-status", message);
+  if (!apiKey) {
+    status("Paste a Personal API key first.");
+    return;
+  }
+  if (log.startUtcMs == null) {
+    status(
+      "This log has no recorded UTC clock, so Garmin heart rate cannot be placed in its time frame.",
+    );
+    return;
+  }
+  hrBusy = true;
+  updateAvailability();
+  try {
+    const client = garminClient({ baseUrl: "/garmin-api" });
+    if (!garminAuth || garminAuth.key !== apiKey) {
+      status("Exchanging the key for a 24-hour Garmin access token…");
+      garminAuth = { key: apiKey, token: await client.exchangeToken(apiKey) };
+    }
+    const authed = async <T>(call: (token: string) => Promise<T>): Promise<T> => {
+      try {
+        return await call(garminAuth!.token);
+      } catch (e) {
+        // A token can be revoked early; exchange once more, then give up.
+        if (!(e instanceof Error) || !/rejected/.test(e.message)) throw e;
+        garminAuth = { key: apiKey, token: await client.exchangeToken(apiKey) };
+        return call(garminAuth.token);
+      }
+    };
+    const startMs = log.startUtcMs,
+      endMs = startMs + log.duration * 1000;
+    const dates = utcDatesForWindow(startMs, endMs);
+
+    // Per-second heart rate exists only inside activities recorded on the watch.
+    status("Searching for Garmin activities overlapping the log…");
+    const search = await authed((token) =>
+      client.searchActivities(token, dates[0], dates.at(-1)!),
+    );
+    const overlapping = parseOverlappingActivities(search, startMs, endMs).slice(0, 10);
+    const activitySamples: HeartRateSample[] = [];
+    for (const [i, activity] of overlapping.entries()) {
+      status(
+        `Downloading recorded activity “${activity.name}” (${i + 1} of ${overlapping.length})…`,
+      );
+      const zip = await authed((token) => client.downloadActivity(token, activity.activityId));
+      const file = await extractActivityFit(new Uint8Array(zip));
+      activitySamples.push(...heartRateFromFit(file.content));
+    }
+
+    const days: HeartRateSample[][] = [];
+    for (const [i, date] of dates.entries()) {
+      status(`Fetching continuous heart rate for ${date} (${i + 1} of ${dates.length})…`);
+      const body = await authed((token) => client.fetchDailyHeartRate(token, date));
+      days.push(parseDailyHeartRate(body));
+    }
+    const daily = mergeHeartRateSamples(days);
+    const merged = blendHeartRate(
+      activitySamples,
+      overlapping,
+      daily,
+    );
+    if (!merged.length) {
+      status(
+        overlapping.length
+          ? "The overlapping recorded activities contain no heart-rate measurements. A watch activity recorded without heart-rate data has nothing to add."
+          : "Garmin returned no heart-rate measurements for these days. Per-second heart rate needs an activity recorded on the watch during the log; otherwise only continuous wrist heart rate exists, which needs the watch worn with the wrist setting enabled.",
+      );
+      return;
+    }
+    const result = await request<{ channel: Channel }>("add-heart-rate", {
+      token: parsedToken,
+      heartRate: merged,
+    });
+    // Keep the main-thread copy identical to the worker's log.
+    const c = result.channel,
+      existing = log.channels.findIndex((x) => x.id === c.id);
+    if (existing >= 0) log.channels[existing] = c;
+    else log.channels.push(c);
+    const select = el<HTMLSelectElement>("channel");
+    if (![...select.options].some((o) => o.value === c.id)) {
+      const option = document.createElement("option");
+      option.value = c.id;
+      option.textContent = `${c.label} (${c.unit})`;
+      select.append(option);
+    }
+    const inWindow = merged.filter((s) => s.utcMs >= startMs && s.utcMs <= endMs);
+    const perSecond = inWindow.filter((s) =>
+      overlapping.some((a) => s.utcMs >= a.startUtcMs && s.utcMs <= a.endUtcMs),
+    ).length;
+    const continuous = inWindow.length - perSecond;
+    const deltas = c.times
+      .slice(1)
+      .map((t, i) => t - c.times[i])
+      .filter((d) => d > 0)
+      .sort((a, b) => a - b);
+    const spacing = deltas.length
+      ? ` Typical spacing ${deltas[Math.floor(deltas.length / 2)].toFixed(1)} s between neighbouring samples; gaps are kept, never filled.`
+      : "";
+    const composition = [
+      perSecond
+        ? `${perSecond.toLocaleString()} from ${overlapping.length} recorded ${overlapping.length === 1 ? "activity" : "activities"}`
+        : null,
+      continuous ? `${continuous.toLocaleString()} continuous wrist` : null,
+    ]
+      .filter(Boolean)
+      .join(" + ");
+    const coverage =
+      c.times.length > 1
+        ? ` They span ${c.times[0].toFixed(1)} s to ${c.times.at(-1)!.toFixed(1)} s of the log's ${log.duration.toFixed(0)} s — where no samples exist, the watch measured nothing there.`
+        : "";
+    status(
+      `Added ${c.times.length.toLocaleString()} measured heart-rate samples inside the log's time frame (${composition}).${coverage}${spacing} Select fitness.heart_rate in the trace to inspect them; FIT exports carry them as native heart rate.`,
+    );
+    showDiagnostics();
+    renderFrame();
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    status(
+      /failed to fetch|networkerror/i.test(message)
+        ? "Could not reach the Garmin proxy. This feature needs the local dev server (npm run dev); a statically hosted copy has nowhere to forward the request."
+        : message,
+    );
+  } finally {
+    hrBusy = false;
+    updateAvailability();
+  }
+}
+el("fetch-hr").onclick = () => void fetchHeartRate();
+el<HTMLInputElement>("garmin-key").oninput = updateAvailability;
 el("download").onclick = () => void exportFile();
 el("download-report").onclick = () => void exportFile(true);
+el("lap-start").onclick = () => {
+  video.pause();
+  lapStartVideo = videoTime;
+  if (lapEndVideo != null && lapEndVideo <= lapStartVideo) lapEndVideo = null;
+  renderLapLines();
+  updateLapUi();
+};
+el("lap-end").onclick = () => {
+  if (lapStartVideo == null) return;
+  video.pause();
+  // A finish picked before the start becomes the new start; the old start
+  // becomes the finish, so the timed span is always positive.
+  lapEndVideo = videoTime;
+  if (lapEndVideo <= lapStartVideo) {
+    lapEndVideo = lapStartVideo;
+    lapStartVideo = videoTime;
+  }
+  renderLapLines();
+  updateLapUi();
+};
+el("lap-clear").onclick = () => {
+  lapStartVideo = null;
+  lapEndVideo = null;
+  renderLapLines();
+  updateLapUi();
+};
 el("save-project").onclick = () => {
   if (!logFile) return;
   const descriptor = (f: File | null) =>
@@ -737,6 +1006,10 @@ el("save-project").onclick = () => {
     offset,
     source,
     referenceUtcMs: validClock(),
+    manualLap:
+      lapStartVideo == null
+        ? null
+        : { startVideo: lapStartVideo, endVideo: lapEndVideo },
   };
   download(
     JSON.stringify(project, null, 2),

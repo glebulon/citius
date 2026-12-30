@@ -2,6 +2,10 @@ import { parseLog } from "../../src/alignment/import.ts";
 import { exportLog, report } from "../../src/alignment/export.ts";
 import { readVideoMotion, type Trailer } from "../../src/alignment/video.ts";
 import { alignMotion } from "../../src/alignment/motion.ts";
+import {
+  addHeartRateToLog,
+  type HeartRateSample,
+} from "../../src/alignment/garmin.ts";
 import type {
   Log,
   ExportSettings,
@@ -24,6 +28,7 @@ self.addEventListener(
       token?: number;
       video?: Blob;
       trailer?: Trailer;
+      heartRate?: HeartRateSample[];
     }>,
   ) => {
     const message = event.data;
@@ -40,9 +45,14 @@ self.addEventListener(
             "The telemetry source changed. Wait for parsing to finish, then download again.",
           );
         const input = log;
-        value = message.action === "motion"
-          ? alignMotion(input, await readVideoMotion(message.video!, message.trailer!))
-          : message.action === "export"
+        if (message.action === "motion")
+          value = alignMotion(input, await readVideoMotion(message.video!, message.trailer!));
+        else if (message.action === "add-heart-rate") {
+          const result = addHeartRateToLog(input, message.heartRate ?? []);
+          if (!result.channel) throw new Error(result.reason ?? "No heart rate was added.");
+          value = { channel: result.channel };
+        } else
+          value = message.action === "export"
             ? exportLog(log, message.settings, message.format)
             : report(log, message.settings, message.format);
       }
